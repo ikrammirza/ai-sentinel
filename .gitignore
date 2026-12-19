@@ -1,0 +1,38 @@
+
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Model weights
+*.pt
+*.onnx
+*.engine
+
+# Uploaded videos
+videos/
+*.mp4
+*.avi
+*.mov
+
+# Generated output
+outputs/
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Python testing/cache
+.pytest_cache/
+.mypy_cache/
