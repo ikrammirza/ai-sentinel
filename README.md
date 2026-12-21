@@ -1,0 +1,321 @@
+# 🛡️ AI Sentinel
+
+**Intelligent CCTV Surveillance & Activity Monitoring**
+
+AI Sentinel is a hackathon prototype that analyses uploaded CCTV footage on an ordinary CPU-only laptop. It detects people and a few object types, tracks each person with a unique ID, watches a restricted zone you draw on the video, and raises timestamped security events with snapshots in a Streamlit dashboard.
+
+It uses **pretrained models only** (no training), runs **fully offline after the first model download**, and needs **no database, no GPU and no external services**.
+
+---
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Video ingestion** | Upload MP4, AVI or MOV. Validates the file (empty, corrupt, unsupported codec) and shows resolution, FPS, frame count and duration. |
+| **Detection** | YOLOv8n (COCO) detects people, bicycles, cars, motorcycles, buses, trucks, backpacks, handbags and suitcases, drawn with class labels and confidence. |
+| **Tracking** | ByteTrack (built into Ultralytics) gives each person a unique ID that is kept across consecutive frames while they remain trackable. |
+| **Restricted zone** | Draw a polygon by clicking corners on the first frame, or type normalized coordinates. The zone is drawn on every processed frame. |
+| **Event engine** | Raises `RESTRICTED_AREA_ENTRY`, `RESTRICTED_AREA_EXIT` and `LOITERING` events, each with track ID, zone name, **video** timestamp, description and a snapshot. |
+| **Dashboard** | Live annotated video, progress, tracked-people count, people inside the zone, inference time, processing FPS, alert cards, event history table and CSV download. |
+
+### Events
+
+| Event | When it is raised |
+|---|---|
+| `RESTRICTED_AREA_ENTRY` | A tracked person's bottom-center point moves from outside to inside the zone. Raised once per visit. |
+| `RESTRICTED_AREA_EXIT` | The person leaves the zone, or their track is lost while inside (the description then says the exit was not observed). |
+| `LOITERING` | A person stays continuously inside the zone longer than the threshold (default 10 s of **video time**). Raised once per visit; the timer resets when they leave. |
+
+A person is "inside" when the **bottom-center of their bounding box** (an estimate of where their feet touch the ground) is inside the polygon.
+
+---
+
+## How it works
+
+```
+Uploaded video
+     │
+     ▼
+OpenCV (read frames, metadata)
+     │
+     ▼
+YOLOv8n detection  ──►  ByteTrack (persistent IDs)
+                                │
+                                ▼
+                 Event engine (point-in-polygon, entry/exit/loitering,
+                               snapshots, video timestamps)
+                                │
+                                ▼
+                       Streamlit dashboard
+```
+
+---
+
+## Project structure
+
+```
+ai-sentinel/
+├── app.py                  # Streamlit dashboard (UI and processing loop)
+├── config.py               # Default zone, thresholds, snapshot settings
+├── detector.py             # YOLOv8n loading, detection, box drawing
+├── tracker.py              # ByteTrack tracking via Ultralytics
+├── event_engine.py         # Zone logic, events, snapshots, zone drawing
+├── video_processor.py      # Upload saving, validation, metadata, first frame
+├── test_event_engine.py    # Optional offline test of the event logic
+├── requirements.txt
+├── README.md
+├── videos/                 # Uploaded videos are saved here
+└── outputs/
+    └── alerts/             # Event snapshots, one sub-folder per run
+```
+
+`yolov8n.pt` (the model weights, about 6 MB) is downloaded automatically into the project folder the first time you run detection.
+
+---
+
+## Requirements
+
+- **Windows 11** (developed and tested here). Other systems should work but are untested.
+- **Python 3.11**
+- About **2 GB** of free disk space (PyTorch and Ultralytics)
+- **Internet access for the first run** (to install packages and download the model weights)
+- No NVIDIA GPU needed. Everything runs on the CPU.
+
+---
+
+## Installation
+
+Open **PowerShell** and run the commands below.
+
+### 1. Go to the project folder
+
+```powershell
+cd path\to\ai-sentinel
+```
+
+### 2. Create and activate a virtual environment
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+If PowerShell blocks the activation script, run this once and try again:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+Your prompt should now start with `(.venv)`.
+
+### 3. Install the CPU-only build of PyTorch first
+
+Installing this first stops Ultralytics from pulling the large CUDA build.
+
+```powershell
+python -m pip install --upgrade pip
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+
+### 4. Install the remaining dependencies
+
+```powershell
+pip install -r requirements.txt
+```
+
+`requirements.txt` contains:
+
+```
+streamlit>=1.40
+opencv-python>=4.9
+numpy>=1.26
+pandas>=2.1
+ultralytics>=8.3
+streamlit-image-coordinates>=0.1.6
+```
+
+### 5. Verify the installation (optional but recommended)
+
+```powershell
+python -c "import torch; print('torch', torch.__version__, '| CUDA available:', torch.cuda.is_available())"
+python -c "from ultralytics import YOLO; m = YOLO('yolov8n.pt'); print('model classes:', len(m.names))"
+python test_event_engine.py
+```
+
+Expected results:
+
+- `CUDA available: False` (this is correct for a CPU-only setup)
+- `model classes: 80` (this also downloads `yolov8n.pt` on the first run)
+- `All event engine checks passed.`
+
+---
+
+## Running the application
+
+Always run from inside the `ai-sentinel` folder with the virtual environment active:
+
+```powershell
+cd path\to\ai-sentinel
+.venv\Scripts\Activate.ps1
+streamlit run app.py
+```
+
+Your browser opens at **http://localhost:8501**. Press `Ctrl+C` in the terminal to stop the server.
+
+Useful options:
+
+```powershell
+# Use another port if 8501 is busy
+streamlit run app.py --server.port 8502
+
+# Allow uploads larger than the 200 MB default (value in MB)
+streamlit run app.py --server.maxUploadSize 500
+```
+
+---
+
+## Using the dashboard
+
+1. **Upload** an MP4, AVI or MOV file. The app shows a video preview, the first frame and the video details.
+2. **Draw the restricted zone** in *Restricted Zone Preview*:
+   - Click the image to add corners **in order around the shape** (at least 3). Each corner is numbered.
+   - Use **Undo last point**, **Clear all points** or **Reset to default zone** to fix mistakes.
+   - Or type corners in the sidebar box, one `x, y` pair per line (see [Zone coordinates](#zone-coordinates)).
+3. **Adjust the sidebar settings** if needed:
+
+   | Setting | Meaning |
+   |---|---|
+   | Confidence threshold | Boxes below this are hidden and not counted (default 0.35). |
+   | Process every Nth frame | 1 analyses every frame (best for tracking). Higher is faster but IDs are less stable. |
+   | Inference size | Smaller is faster on CPU but may miss small or distant objects. |
+   | Track people only | Detects and tracks only people (faster, cleaner IDs). |
+   | Zone name | Label shown on the video and in events (use plain English letters). |
+   | Loitering threshold | Seconds of continuous presence in the zone before one `LOITERING` event (default 10). |
+
+4. Click **▶ Start tracking**. Watch the annotated video, live metrics, alert cards and event history. Use **■ Stop** to halt, or **↺ Reset** to clear results.
+5. When processing ends, review the **Run summary** (zone counts, person track log) and download the **event history as CSV**.
+
+Settings and the zone editor are locked while a run is in progress, because changing them would restart processing. Press Stop first.
+
+---
+
+## Zone coordinates
+
+Zone corners are stored as **normalized** coordinates, so they work for any video resolution:
+
+- `x`: **0.0** = left edge, **1.0** = right edge
+- `y`: **0.0** = **top** edge, **1.0** = **bottom** edge
+
+Examples (one corner per line in the sidebar box):
+
+```
+# Right half of the frame
+0.5, 0.0
+1.0, 0.0
+1.0, 1.0
+0.5, 1.0
+```
+
+```
+# Centre doorway
+0.40, 0.30
+0.60, 0.30
+0.60, 0.90
+0.40, 0.90
+```
+
+To change the **defaults** that load when the app starts, edit `config.py`.
+
+---
+
+## Configuration (`config.py`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ZONE_NAME` | `"Restricted Zone A"` | Default zone name. |
+| `ZONE_POLYGON_NORMALIZED` | lower-right rectangle | Default zone corners. |
+| `LOITERING_THRESHOLD_S` | `10.0` | Default loitering threshold (video seconds). |
+| `TRANSITION_FRAMES` | `3` | Consecutive processed frames needed to confirm entering or leaving. Filters jitter at the zone edge. Use `1` to react to every frame. |
+| `LOST_TRACK_TIMEOUT_S` | `2.0` | A person inside the zone whose ID is not seen for this long is closed with an exit event (exit not observed). |
+| `FALLBACK_FPS` | `25.0` | Used for timestamps only if a video does not report its FPS. |
+| `SNAPSHOT_MAX_WIDTH` | `1280` | Snapshots wider than this are downscaled. |
+| `SNAPSHOT_JPEG_QUALITY` | `85` | JPEG quality of snapshots. |
+| `ALERT_DIR` | `outputs/alerts` | Where snapshots are saved. |
+
+Restart the app after editing `config.py`.
+
+---
+
+## Outputs
+
+- **Snapshots:** `outputs/alerts/run_<date>_<time>_<tag>/`, one JPEG per event, named like `EV-0001_RESTRICTED_AREA_ENTRY_id3_t12.4s.jpg`. Each image shows the annotated frame with a header bar (event type, ID, zone, video time). Each run uses a new folder.
+- **Event history:** shown in the dashboard and downloadable as `ai_sentinel_events.csv`.
+- **Uploaded videos:** saved in `videos/`.
+
+Snapshots and videos are not deleted automatically. Clear these folders yourself when you no longer need them.
+
+---
+
+## Testing
+
+### Automated logic test (no video or model needed)
+
+```powershell
+python test_event_engine.py
+```
+
+This feeds simulated tracked people through the event engine and checks: one entry per visit, exit on leaving, re-entry, a single loitering event, timer reset, edge jitter, lost tracks, no-person frames and ignored detections.
+
+### Suggested manual checks
+
+1. Use a fixed-camera clip where a person walks into an area, stays, leaves and returns.
+2. Draw the zone over that area and start tracking.
+3. Confirm: one entry alert with the correct ID, timestamp and snapshot; no duplicates while inside; an exit alert on leaving; a second entry on return.
+4. Set the loitering threshold below the person's stay time and confirm exactly one `LOITERING` alert per visit.
+5. Test a clip or section with nobody in view (no errors expected).
+6. Compare event timestamps with your video player.
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `Activate.ps1 cannot be loaded` | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate again. |
+| `py -3.11` not found | Install Python 3.11 from python.org (tick *Add to PATH*) or check `py -0` for installed versions. |
+| `ModuleNotFoundError` | The virtual environment is not active or the install is incomplete. Run `.venv\Scripts\Activate.ps1`, then `pip install -r requirements.txt`. |
+| Very large download or CUDA packages being installed | Install PyTorch with the CPU command in step 3 **before** `requirements.txt`. |
+| "Could not load the YOLO model" | The first run needs internet to download `yolov8n.pt`. Run the verification command in step 5 and check your connection or proxy. |
+| Video won't play in the preview | Browsers support few codecs (AVI and some MOV often fail). Analysis still works because OpenCV reads the file. Converting to H.264 MP4 fixes playback. |
+| "Invalid video" / "could not open" | The file is corrupt or uses an unsupported codec. Re-export it as H.264 MP4. |
+| Clicking the zone image does nothing, or a note about `streamlit-image-coordinates` appears | Run `pip install -r requirements.txt` and restart the app. Meanwhile, edit the zone as text in the sidebar. |
+| Start button is disabled | The zone polygon is invalid (needs at least 3 corners with values from 0 to 1). The sidebar explains the problem. |
+| Processing is slow | Lower *Inference size*, raise *Process every Nth frame* (IDs become less stable), tick *Track people only*, or use a shorter or lower-resolution clip. |
+| Changes to `config.py` or code are ignored | Stop the app with `Ctrl+C` and start it again. |
+| Port already in use | Start with `streamlit run app.py --server.port 8502`. |
+
+---
+
+## Known limitations
+
+- **CPU speed:** YOLOv8n on a laptop CPU is far slower than real time for high-resolution video. Expect a few to a few dozen processed frames per second, depending on the machine.
+- **Tracking:** ByteTrack uses motion and box overlap only, with no appearance matching. IDs can switch when people cross or are hidden, and a person lost for longer than the tracker's buffer (about one second at 30 FPS) gets a **new ID**. The system does not re-identify people who leave and return, and "Unique IDs seen" is not a verified head count.
+- **Detection:** YOLOv8n is the smallest model. It can miss small or distant people and produce false positives, especially for handbags and backpacks. Only the 9 COCO classes listed above are reported.
+- **Zone logic:**
+  - The feet position is estimated from the bounding box, and is less accurate when legs are hidden or the camera looks steeply down.
+  - The zone is fixed in image coordinates, so it is meant for **fixed cameras**.
+  - An ID switch inside the zone ends one visit and starts another, which resets the loitering timer.
+  - A person first seen already inside the zone gets an entry event worded "first observed inside".
+  - People still inside when the video ends do not get an exit event.
+  - Only one zone is supported, and the app does not check for self-crossing polygons.
+- **Timestamps** are `frame index ÷ FPS`. They are accurate for constant-frame-rate CCTV footage but can drift on variable-frame-rate videos.
+- **Zone editor:** corners are added by clicking, and you cannot drag existing corners. Use Undo or edit the numbers.
+- **One browser session at a time:** the model and tracker are shared across sessions.
+- **Scope:** AI Sentinel does **not** perform fall detection, activity or behaviour recognition, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
+
+---
+
+## Tech stack
+
+Python 3.11 · OpenCV · Ultralytics YOLOv8n · ByteTrack · Streamlit · NumPy · Pandas · Pillow · streamlit-image-coordinates · PyTorch (CPU)
