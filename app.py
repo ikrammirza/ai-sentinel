@@ -1,6 +1,7 @@
-"""AI Sentinel: Phase 4 Streamlit interface.
+"""AI Sentinel: Phase 4.1 Streamlit interface.
 
-Video ingestion + YOLOv8n detection + ByteTrack tracking + restricted-zone event engine.
+Video ingestion + YOLOv8n detection + ByteTrack tracking + restricted-zone event engine,
+with a click-to-draw zone editor on the first-frame preview.
 """
 
 from __future__ import annotations
@@ -11,6 +12,15 @@ from pathlib import Path
 import cv2
 import pandas as pd
 import streamlit as st
+from PIL import Image
+
+try:
+    from streamlit_image_coordinates import streamlit_image_coordinates
+
+    HAS_CLICK_CANVAS = True
+except ImportError:  # optional: the text-based polygon editor still works without it
+    streamlit_image_coordinates = None
+    HAS_CLICK_CANVAS = False
 
 import config
 from detector import (
@@ -26,6 +36,7 @@ from event_engine import (
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_LOITERING,
+    ZONE_COLOR_BGR,
     EventEngine,
     ZoneConfigError,
     draw_zone_overlay,
@@ -52,6 +63,7 @@ OUTPUTS_DIR.mkdir(exist_ok=True)
 config.ALERT_DIR.mkdir(parents=True, exist_ok=True)
 
 DISPLAY_MAX_WIDTH = 960  # annotated frames are downscaled to this width for the browser
+ZONE_CANVAS_WIDTH = 640  # width (px) of the clickable zone editor image
 
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
 
@@ -161,6 +173,31 @@ if "det_state" not in st.session_state:
     st.session_state.det_video = None
 
 
+# ---------- Zone editor state ----------
+# zone_points (normalized (x, y) tuples) is the single source of truth for the polygon being
+# drawn. The sidebar text box mirrors it, and typing valid text in the box updates it.
+def zone_undo() -> None:
+    points = st.session_state.zone_points
+    st.session_state.zone_points = points[:-1]
+    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+
+
+def zone_clear() -> None:
+    st.session_state.zone_points = []
+    st.session_state.zone_polygon_text = ""
+
+
+def zone_use_default() -> None:
+    st.session_state.zone_points = [tuple(p) for p in config.ZONE_POLYGON_NORMALIZED]
+    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+
+
+if "zone_points" not in st.session_state:
+    st.session_state.zone_points = [tuple(p) for p in config.ZONE_POLYGON_NORMALIZED]
+    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+    st.session_state.zone_last_click = None
+
+
 @st.cache_resource(show_spinner="Loading YOLOv8n (the first run downloads the weights)...")
 def get_model():
     """Load YOLO once per server process; never called inside the frame loop's body."""
@@ -176,6 +213,29 @@ def to_display_rgb(frame_bgr):
             frame_bgr, (DISPLAY_MAX_WIDTH, int(height * scale)), interpolation=cv2.INTER_AREA
         )
     return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
+
+def draw_zone_editor(frame_bgr, points_norm, zone_name: str):
+    """Draw the zone being edited: filled polygon (3+ points) or an open line, plus numbered corners."""
+    if not points_norm:
+        return frame_bgr
+    height, width = frame_bgr.shape[:2]
+    pixels = polygon_to_pixels(points_norm, width, height)
+
+    if len(pixels) >= 3:
+        draw_zone_overlay(frame_bgr, pixels, zone_name)
+    elif len(pixels) == 2:
+        cv2.polylines(frame_bgr, [pixels.reshape(-1, 1, 2)], False, ZONE_COLOR_BGR, 2, cv2.LINE_AA)
+
+    for number, (x, y) in enumerate(pixels, start=1):
+        center = (int(x), int(y))
+        cv2.circle(frame_bgr, center, 6, (255, 255, 255), cv2.FILLED, cv2.LINE_AA)
+        cv2.circle(frame_bgr, center, 6, ZONE_COLOR_BGR, 2, cv2.LINE_AA)
+        cv2.putText(
+            frame_bgr, str(number), (center[0] + 9, center[1] - 9),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
+        )
+    return frame_bgr
 
 
 def record_frame(stats, detections, infer_ms, frame_idx, total_frames, elapsed_s, display_rgb):
@@ -467,18 +527,26 @@ with st.sidebar:
         disabled=is_running,
         help="Continuous video time inside the zone before one LOITERING alert is raised.",
     )
+
+    # Keep the text box in sync with the clicked corners. This must happen BEFORE the
+    # text_area below is created (Streamlit forbids changing a widget's value afterwards).
+    if st.session_state.pop("zone_text_dirty", False) or "zone_polygon_text" not in st.session_state:
+        st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+
     polygon_text = st.text_area(
         "Zone polygon (normalized x, y per line)",
-        value=polygon_to_text(config.ZONE_POLYGON_NORMALIZED),
+        key="zone_polygon_text",
         height=150,
         disabled=is_running,
-        help="One corner per line as 'x, y' with values from 0 to 1. x: 0 = left edge, 1 = right "
-        "edge. y: 0 = TOP edge, 1 = BOTTOM edge. At least 3 points, in order around the shape, "
+        help="Click corners on the 'Restricted Zone Preview' image, or type them here: one corner "
+        "per line as 'x, y' with values from 0 to 1. x: 0 = left edge, 1 = right edge. "
+        "y: 0 = TOP edge, 1 = BOTTOM edge. At least 3 points, in order around the shape, "
         "edges must not cross. Press Ctrl+Enter (or click outside the box) to apply.",
     )
     try:
         zone_polygon = parse_polygon_text(polygon_text)
         zone_valid = True
+        st.session_state.zone_points = list(zone_polygon)  # typed edits update the click editor
     except ZoneConfigError as exc:
         zone_polygon = None
         zone_valid = False
@@ -489,38 +557,98 @@ with st.sidebar:
         f"Model: {MODEL_NAME} (COCO, CPU) · Tracker: ByteTrack"
     )
 
-# ---------- Restricted zone preview ----------
+# ---------- Restricted zone editor / preview ----------
 st.divider()
 st.subheader("Restricted Zone Preview")
 zone_left, zone_right = st.columns([2, 1])
+
+frame_h, frame_w = first_frame.shape[:2]
+canvas_w = min(ZONE_CANVAS_WIDTH, frame_w)
+canvas_h = max(1, round(frame_h * canvas_w / frame_w))
+canvas_bgr = cv2.cvtColor(
+    cv2.resize(first_frame, (canvas_w, canvas_h), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR
+)
+draw_zone_editor(canvas_bgr, st.session_state.zone_points, zone_name.strip() or "Restricted Zone")
+canvas_image = Image.fromarray(cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB))
+points_count = len(st.session_state.zone_points)
+
 with zone_left:
-    if zone_valid:
-        preview_bgr = cv2.cvtColor(first_frame, cv2.COLOR_RGB2BGR)
-        preview_h, preview_w = preview_bgr.shape[:2]
-        zone_px = polygon_to_pixels(zone_polygon, preview_w, preview_h)
-        draw_zone_overlay(preview_bgr, zone_px, zone_name.strip() or "Restricted Zone")
-        st.image(to_display_rgb(preview_bgr), channels="RGB", use_container_width=True)
+    if HAS_CLICK_CANVAS and not is_running:
+        click = streamlit_image_coordinates(canvas_image, width=canvas_w, key="zone_canvas")
+        st.caption(
+            f"{points_count} corner(s) placed. Click the image to add corner {points_count + 1}. "
+            "Place corners in order around the shape (at least 3)."
+        )
+
+        # The component keeps returning its last click on later reruns, so each click is
+        # identified by its time stamp and position and is only added once.
+        if click is not None:
+            click_id = (click.get("unix_time"), click.get("x"), click.get("y"))
+            if click_id != st.session_state.zone_last_click:
+                st.session_state.zone_last_click = click_id
+                shown_w = click.get("width") or canvas_w
+                shown_h = click.get("height") or canvas_h
+                norm_x = min(max(click["x"] / max(shown_w - 1, 1), 0.0), 1.0)
+                norm_y = min(max(click["y"] / max(shown_h - 1, 1), 0.0), 1.0)
+                st.session_state.zone_points = [
+                    *st.session_state.zone_points,
+                    (round(norm_x, 3), round(norm_y, 3)),
+                ]
+                st.session_state.zone_text_dirty = True
+                st.rerun()  # redraw the polygon and refresh the sidebar text box
     else:
-        st.warning("Fix the zone polygon in the sidebar to see the preview and start analysis.")
+        st.image(canvas_image, use_container_width=True)
+        if not HAS_CLICK_CANVAS:
+            st.info(
+                "Click-to-draw needs the 'streamlit-image-coordinates' package "
+                "(pip install streamlit-image-coordinates). You can still edit the polygon "
+                "as text in the sidebar."
+            )
+        else:
+            st.caption("The zone editor is locked while processing. Press Stop to edit it.")
+
+    if not zone_valid:
+        st.warning("The zone is not valid yet. Add at least 3 corners (details are in the sidebar).")
+
 with zone_right:
+    st.markdown("**Draw the restricted zone**")
+    st.caption(
+        "Click corners on the image, in order around the shape. Use the buttons to fix mistakes, "
+        "or fine-tune the numbers in the sidebar. A person is 'inside' when the bottom-center of "
+        "their box is inside the polygon."
+    )
+    st.button(
+        "↩ Undo last point",
+        on_click=zone_undo,
+        disabled=is_running or points_count == 0,
+        use_container_width=True,
+    )
+    st.button(
+        "✖ Clear all points",
+        on_click=zone_clear,
+        disabled=is_running or points_count == 0,
+        use_container_width=True,
+    )
+    st.button(
+        "⟲ Reset to default zone",
+        on_click=zone_use_default,
+        disabled=is_running,
+        use_container_width=True,
+    )
     st.markdown(
         "**Events raised for people inside this zone**\n"
         "- `RESTRICTED_AREA_ENTRY`: once per visit\n"
         "- `RESTRICTED_AREA_EXIT`: when the visit ends\n"
         "- `LOITERING`: once per visit, after the threshold"
     )
-    st.caption(
-        "A person is 'inside' when the bottom-center of their box is inside the polygon. "
-        "Edit the polygon in the sidebar: x runs left to right and y runs top to bottom, "
-        "both from 0 to 1. Defaults live in config.py."
-    )
     if zone_valid:
+        zone_px = polygon_to_pixels(zone_polygon, frame_w, frame_h)
         st.dataframe(
             pd.DataFrame(
                 {
                     "Point": list(range(1, len(zone_px) + 1)),
-                    f"x px (of {preview_w})": zone_px[:, 0].tolist(),
-                    f"y px (of {preview_h})": zone_px[:, 1].tolist(),
+                    f"x px (of {frame_w})": zone_px[:, 0].tolist(),
+                    f"y px (of {frame_h})": zone_px[:, 1].tolist(),
                 }
             ),
             hide_index=True,
