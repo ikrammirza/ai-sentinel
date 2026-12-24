@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from datetime import date as date_type
 from datetime import datetime, time, timedelta
 
 import numpy as np
@@ -86,26 +87,39 @@ class Schedule:
                 return kind, shift
         return OFF, None
 
-    def intervals(self, end_s: float, kind: str = WORK) -> list[Interval]:
-        """Parts of 0..end_s that are of the given kind."""
-        cuts = {0.0, end_s}
+    def pieces(self, start_s: float, end_s: float) -> list[tuple[float, float, str, Shift | None]]:
+        """start_s..end_s cut wherever a shift or break begins or ends: (start, end, kind, shift)."""
+        cuts = {start_s, end_s}
         if self.shifts:
             clock_times = {c for s in self.shifts for c in (s.start, s.end, *(x for b in s.breaks for x in b))}
-            for day in range((timedelta(seconds=end_s)).days + 2):
-                date = self.started_at.date() + timedelta(days=day)
+            date = (self.started_at + timedelta(seconds=start_s)).date()
+            last = (self.started_at + timedelta(seconds=end_s)).date()
+            while date <= last:
                 for clock in clock_times:
                     offset = (datetime.combine(date, clock) - self.started_at).total_seconds()
-                    if 0 < offset < end_s:
+                    if start_s < offset < end_s:
                         cuts.add(offset)
+                date += timedelta(days=1)
         ordered = sorted(cuts)
+        return [(a, b, *self.at((a + b) / 2)) for a, b in zip(ordered, ordered[1:])]
+
+    def intervals(self, end_s: float, kind: str = WORK) -> list[Interval]:
+        """Parts of 0..end_s that are of the given kind."""
         result: list[Interval] = []
-        for a, b in zip(ordered, ordered[1:]):
-            if self.at((a + b) / 2)[0] == kind:
-                if result and result[-1][1] == a:
-                    result[-1] = (result[-1][0], b)
-                else:
-                    result.append((a, b))
+        for start, end, piece_kind, _ in self.pieces(0.0, end_s):
+            if piece_kind != kind:
+                continue
+            if result and result[-1][1] == start:
+                result[-1] = (result[-1][0], end)
+            else:
+                result.append((start, end))
         return result
+
+    def shift_date(self, t: float, shift: Shift | None) -> date_type:
+        """The day a shift belongs to: a night shift counts for the day on which it started."""
+        moment = self.started_at + timedelta(seconds=t)
+        after_midnight = shift is not None and shift.end <= shift.start and moment.time() < shift.end
+        return moment.date() - timedelta(days=1) if after_midnight else moment.date()
 
 
 # --------------------------------------------------------------------------------------
@@ -288,6 +302,16 @@ class StationStatus:
         return f"{self.missing} missing" if self.missing else "Fully staffed"
 
 
+@dataclass
+class StationHour:
+    """The totals of one station within one clock hour and shift."""
+
+    status: StationStatus
+    hour_start: datetime
+    shift_name: str  # "" when no shifts are set
+    shift_date: date_type
+
+
 class StationMonitor:
     """Work status and alerts for every workstation zone. Call update() after EventEngine.update()
     and ActivityMonitor.update(). Without an ActivityMonitor only presence is judged."""
@@ -322,30 +346,72 @@ class StationMonitor:
             motion.setdefault(period.track_id, []).append(period)
         return presences, motion
 
+    @staticmethod
+    def _add_totals(
+        row: StationStatus,
+        presences: list[Presence],
+        motion: dict[int, list[MotionPeriod]],
+        now_s: float,
+        work: list[Interval],
+        breaks: list[Interval],
+    ) -> None:
+        """Fill the totals and the current headcount of row."""
+        zone = row.zone
+        for presence in presences:
+            parts = split_presence(
+                zone, presence, [p for tid in presence.track_ids for p in motion.get(tid, [])], now_s
+            )
+            row.active_s += _seconds(_overlap(parts[ACTIVE], work))
+            row.idle_s += _seconds(_overlap(parts[IDLE], work))
+            row.unclear_s += _seconds(_overlap(parts[UNCLEAR], work))
+            if presence.still_inside:
+                row.present += 1
+                latest = max(parts, key=lambda name: max((end for _, end in parts[name]), default=-1.0))
+                setattr(row, latest, getattr(row, latest) + 1)
+        for start, end, count in _headcount(presences, now_s):
+            row.away_s += max(0, zone.crew_size - count) * _seconds(_overlap([(start, end)], work))
+        row.expected_s = _seconds(work) * zone.crew_size
+        row.break_s = _seconds(breaks) * zone.crew_size
+
     def status(self, now_s: float) -> list[StationStatus]:
         presences, motion = self._collect(now_s)
-        work = self.schedule.intervals(now_s, WORK)
-        break_s = _seconds(self.schedule.intervals(now_s, BREAK))
+        work, breaks = self.schedule.intervals(now_s, WORK), self.schedule.intervals(now_s, BREAK)
         period = self.schedule.at(now_s)[0]
-        result = []
-        for zone in self.stations:
-            row = StationStatus(zone, period, break_s=break_s * zone.crew_size)
-            for presence in presences[zone.zone_id]:
-                parts = split_presence(
-                    zone, presence, [p for tid in presence.track_ids for p in motion.get(tid, [])], now_s
-                )
-                row.active_s += _seconds(_overlap(parts[ACTIVE], work))
-                row.idle_s += _seconds(_overlap(parts[IDLE], work))
-                row.unclear_s += _seconds(_overlap(parts[UNCLEAR], work))
-                if presence.still_inside:
-                    row.present += 1
-                    latest = max(parts, key=lambda name: max((end for _, end in parts[name]), default=-1.0))
-                    setattr(row, latest, getattr(row, latest) + 1)
-            row.expected_s = _seconds(work) * zone.crew_size
-            for start, end, count in _headcount(presences[zone.zone_id], now_s):
-                missing = max(0, zone.crew_size - count)
-                row.away_s += missing * _seconds(_overlap([(start, end)], work))
-            result.append(row)
+        result = [StationStatus(zone, period) for zone in self.stations]
+        for row in result:
+            self._add_totals(row, presences[row.zone.zone_id], motion, now_s, work, breaks)
+        return result
+
+    def hourly(self, from_s: float, now_s: float) -> list[StationHour]:
+        """Totals per clock hour and shift, for every hour that overlaps from_s..now_s. The hours are
+        complete from the start of the run, also when from_s is in the middle of one."""
+        started = self.schedule.started_at
+        if started is None or not self.stations:
+            return []
+        presences, motion = self._collect(now_s)
+        hour = (started + timedelta(seconds=from_s)).replace(minute=0, second=0, microsecond=0)
+        result: list[StationHour] = []
+        while (hour - started).total_seconds() < now_s:
+            begin = max(0.0, (hour - started).total_seconds())
+            end = min(now_s, (hour + timedelta(hours=1) - started).total_seconds())
+            shifts: dict[str, tuple[date_type, list[Interval], list[Interval]]] = {}
+            for a, b, kind, shift in self.schedule.pieces(begin, end):
+                if kind == OFF:
+                    continue
+                name = shift.name if shift else ""
+                entry = shifts.setdefault(name, (self.schedule.shift_date((a + b) / 2, shift), [], []))
+                entry[1 if kind == WORK else 2].append((a, b))
+            for name, (date, work, breaks) in shifts.items():
+                for zone in self.stations:
+                    row = StationStatus(zone, WORK)
+                    inside = [
+                        p
+                        for p in presences[zone.zone_id]
+                        if p.entry_s < end and (p.exit_s is None or p.exit_s > begin)
+                    ]
+                    self._add_totals(row, inside, motion, now_s, work, breaks)
+                    result.append(StationHour(row, hour, name, date))
+            hour += timedelta(hours=1)
         return result
 
     def update(self, timestamp_s: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:

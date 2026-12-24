@@ -21,6 +21,8 @@ It uses **pretrained models only** (no training), runs **fully offline after the
 | **Station crews** | For each workstation: how many of the expected workers are present, active, possibly idle or away, with attendance and worker time. Rules depend on the type of work (computer, machine, tools). |
 | **Workers and shifts** | A page to list workers, set shifts with breaks, and assign a crew to each station. Breaks and off-shift time raise no alerts. |
 | **Live cameras** | Any number of RTSP, HTTP or USB cameras, analysed by a background service that reconnects by itself and keeps running with the browser closed. Camera passwords are encrypted by Windows and stay on the PC. |
+| **Live dashboard** | All stations of all cameras on one screen, the most urgent first, with today's alerts. |
+| **Reports** | Daily and weekly attendance, active, possibly idle and away time per station and shift, with a CSV download. |
 | **Event engine** | Raises `RESTRICTED_AREA_ENTRY`, `RESTRICTED_AREA_EXIT` and `LOITERING` events, each with track ID, zone name, **video** timestamp, description and a snapshot. |
 | **Dashboard** | Live annotated video, progress, tracked-people count, people inside the zone, inference time, processing FPS, alert cards, event history table and CSV download. |
 
@@ -72,11 +74,14 @@ ai-sentinel/
 ├── activity.py             # Standing/walking/sitting, inactivity, activity summaries
 ├── cameras.py              # Camera addresses, passwords, connection test, streaming
 ├── service.py              # Background service that analyses all live cameras
+├── reports.py              # Report calculations
 ├── workforce.py            # Shifts, crews, work status and station alerts
 ├── ui_theme.py             # Shared page styling
 ├── pages/
+│   ├── 0_Live_Dashboard.py
 │   ├── 1_Workers_and_Shifts.py
-│   └── 2_Cameras.py
+│   ├── 2_Cameras.py
+│   └── 3_Reports.py
 ├── zone_analytics.py       # Occupancy, time per zone, movement between zones
 ├── database.py             # SQLite storage: camera zones, runs, visits, events
 ├── detector.py             # YOLOv8n loading, detection, box drawing
@@ -232,6 +237,7 @@ Settings and the zone editor are locked while a run is in progress, because chan
 3. On the main page, choose the clip, draw the zones and press **Save zones for this camera**.
 4. Add shifts and crews on **Workers and Shifts**.
 5. Back on **Cameras**, press **Start monitoring**. You can close the browser; the PC must stay on.
+6. Follow the stations on **Live Dashboard** and see the results on **Reports**.
 
 Changes to cameras, zones or shifts take effect within a few seconds. Each connection period is stored as one run; time without a signal is not counted as absence. The service writes `outputs/service.log`. It can also be started with `python service.py`. It does not start by itself after a restart of the PC.
 
@@ -292,7 +298,7 @@ Restart the app after editing `config.py`.
 - **Event history:** shown in the dashboard and downloadable as `ai_sentinel_events.csv`.
 - **Uploaded videos:** saved in `videos/`.
 
-Snapshots and videos are not deleted automatically. Clear these folders yourself when you no longer need them.
+The monitoring service deletes alert pictures older than 30 days (`SNAPSHOT_KEEP_DAYS` in `config.py`, 0 keeps all). The alerts themselves stay in the database. Uploaded videos are not deleted automatically.
 
 ---
 

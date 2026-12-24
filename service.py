@@ -73,6 +73,31 @@ class Unsaved:
         self._count = len(records)
 
 
+def delete_old_pictures(now: float | None = None) -> int:
+    """Delete alert pictures older than SNAPSHOT_KEEP_DAYS. Alerts themselves stay in the database.
+    Only files that the event engine named are touched."""
+    if config.SNAPSHOT_KEEP_DAYS <= 0:
+        return 0
+    limit = (time.time() if now is None else now) - config.SNAPSHOT_KEEP_DAYS * 86400
+    deleted = 0
+    for folder in config.ALERT_DIR.glob("run_*"):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for picture in folder.glob("EV-*.jpg"):
+            try:
+                if picture.stat().st_mtime < limit:
+                    picture.unlink()
+                    deleted += 1
+            except OSError:
+                pass  # in use; the next clean-up gets it
+        try:
+            if folder.stat().st_mtime < limit:
+                folder.rmdir()  # only works when it is empty
+        except OSError:
+            pass
+    return deleted
+
+
 class Session:
     """One uninterrupted period of one camera, stored as one run. A longer signal loss starts a
     new session, so the lost time never counts as workers being away."""
@@ -103,6 +128,9 @@ class Session:
     def save(self, status: str = RUN_RUNNING) -> list:
         """Store what changed and return the station status."""
         stations = self.stations.status(self.last_t)
+        # Hours can still change backwards: "possibly idle" is decided only after its limit.
+        longest = max((zone.inactive_limit_s for zone in self.stations.stations), default=0.0)
+        hours = self.stations.hourly(max(0.0, self.last_t - longest - 2 * config.REJOIN_GAP_S), self.last_t)
         engine, monitor = self.engine, self.monitor
         self.db.save_run(
             self.run_id,
@@ -112,6 +140,7 @@ class Session:
             self._events.batch(engine.events),
             self._activities.batch(monitor.segments),
             stations,
+            hours,
         )
         current = monitor.current_segment_numbers()
         self._visits.done(engine.visits, lambda visit: visit.exit_s is None)
@@ -283,7 +312,7 @@ class Service:
 
     def run(self) -> None:
         self.db.service_started(os.getpid())
-        last_refresh = -1e9
+        last_refresh = last_cleanup = -1e9
         try:
             while True:
                 now = time.monotonic()
@@ -296,6 +325,11 @@ class Service:
                         self.refresh()
                     except sqlite3.OperationalError as exc:  # database busy: try again next time
                         log.warning("Database: %s", exc)
+                if now - last_cleanup >= config.CLEANUP_INTERVAL_S:
+                    last_cleanup = now
+                    deleted = delete_old_pictures()
+                    if deleted:
+                        log.info("Deleted %d alert pictures older than %d days", deleted, config.SNAPSHOT_KEEP_DAYS)
                 busy = False
                 for worker in list(self.workers.values()):
                     try:

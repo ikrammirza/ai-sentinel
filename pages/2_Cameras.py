@@ -30,7 +30,6 @@ from cameras import (
 from database import Database
 from ui_theme import CUSTOM_CSS
 
-SERVICE_SILENT_S = 60.0  # without a sign of life for this long, the service is considered dead
 NEW = "New camera"
 
 st.set_page_config(page_title="AI Sentinel: Cameras", page_icon="🛡️", layout="wide")
@@ -86,7 +85,7 @@ def stop_service() -> None:
 @st.fragment(run_every=3)
 def live_view() -> None:
     age = db.service_age_s()
-    running = age is not None and age < SERVICE_SILENT_S
+    running = age is not None and age < config.SERVICE_SILENT_S
     state_col, button_col = st.columns([4, 1])
     if running:
         state_col.success("Monitoring is running.")

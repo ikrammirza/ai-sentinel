@@ -126,11 +126,14 @@ SUB_STREAM_HINT = "Use the camera's sub stream: large pictures slow down all cam
 CAMERA_TIMEOUT_S = 8.0
 CAMERA_RETRY_S = (1.0, 3.0, 5.0, 10.0)  # waiting times between connection attempts
 SIGNAL_LOST_S = 10.0  # no picture for this long ends the session
+SERVICE_SILENT_S = 60.0  # without a sign of life for this long, the service counts as stopped
 SERVICE_REFRESH_S = 3.0  # how often the service looks for changed settings
 CLIP_SECONDS = 10.0
 CLIP_FPS = 8.0
 CLIP_MAX_WIDTH = 1280
 
 # ---------- Snapshots ----------
+SNAPSHOT_KEEP_DAYS = 30  # the monitoring service deletes older alert pictures (0 = keep all)
+CLEANUP_INTERVAL_S = 6 * 3600.0
 SNAPSHOT_MAX_WIDTH = 1280
 SNAPSHOT_JPEG_QUALITY = 85
