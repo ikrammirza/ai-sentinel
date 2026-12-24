@@ -1,8 +1,11 @@
-"""Event intelligence engine for AI Sentinel (Phase 4.2: multiple zones).
+"""Event intelligence engine for AI Sentinel (multiple zones, alerting and non-alerting).
 
 Consumes tracked person detections (ByteTrack IDs and boxes from tracker.py) and raises
 entry/exit and loitering events for ANY number of independently configured zones. It contains
 no detector or tracker: one tracker feeds all zones, so a person keeps the same ID everywhere.
+
+A visit record is kept for EVERY zone (see zone_analytics.py). Security events are raised only
+for the zone types in config.ALERT_ZONE_TYPES.
 
 All timing uses VIDEO timestamps passed in by the caller (frame_index / fps), never the
 wall-clock processing time. No Streamlit imports.
@@ -26,6 +29,11 @@ EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
 EVENT_EXIT = "RESTRICTED_AREA_EXIT"
 EVENT_LOITERING = "LOITERING"
 EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT, EVENT_LOITERING)
+
+# Why a visit ended.
+END_LEFT = "left"  # the person was seen leaving
+END_LOST = "track_lost"  # the track disappeared while inside
+END_RUN = "run_ended"  # still inside when the video or the run ended
 
 ZONE_COLOR_BGR = (0, 200, 255)  # default amber (#FFC800)
 
@@ -229,13 +237,18 @@ def draw_zone_overlay(
 # --------------------------------------------------------------------------------------
 @dataclass
 class ZoneDef:
-    """One restricted zone. polygon_norm uses normalized (0-1) coordinates."""
+    """One zone. polygon_norm uses normalized (0-1) coordinates."""
 
     zone_id: str
     name: str
     polygon_norm: list[tuple[float, float]]
     color_hex: str = "#FFC800"
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
+    zone_type: str = "restricted"
+
+    @property
+    def raises_alerts(self) -> bool:
+        return self.zone_type in config.ALERT_ZONE_TYPES
 
     @property
     def color_bgr(self) -> tuple[int, int, int]:
@@ -270,6 +283,27 @@ class SecurityEvent:
 
 
 @dataclass
+class ZoneVisitRecord:
+    """One confirmed stay of one person in one zone. exit_s is None while it is in progress."""
+
+    visit_no: int
+    track_id: int
+    zone_id: str
+    zone_name: str
+    zone_type: str
+    entry_s: float
+    exit_s: float | None = None
+    end_reason: str | None = None
+
+    @property
+    def still_inside(self) -> bool:
+        return self.exit_s is None or self.end_reason == END_RUN
+
+    def duration_s(self, now_s: float) -> float:
+        return max(0.0, (now_s if self.exit_s is None else self.exit_s) - self.entry_s)
+
+
+@dataclass
 class _ZoneVisit:
     """State of ONE person with respect to ONE zone."""
 
@@ -280,6 +314,7 @@ class _ZoneVisit:
     seen_outside: bool = False
     entry_time: float | None = None
     loiter_fired: bool = False
+    record: ZoneVisitRecord | None = None  # the visit in progress
 
 
 @dataclass
@@ -325,6 +360,8 @@ class EventEngine:
                 raise ZoneConfigError(
                     f"Zone '{name}': the loitering threshold must be greater than 0 seconds."
                 )
+            if zone.zone_type not in config.ZONE_TYPES:
+                raise ZoneConfigError(f"Zone '{name}': unknown zone type '{zone.zone_type}'.")
             hex_to_bgr(zone.color_hex)  # validates the colour
             try:
                 polygon = validate_polygon(list(zone.polygon_norm))
@@ -333,7 +370,14 @@ class EventEngine:
             seen_ids.add(zone.zone_id)
             seen_names.add(name.lower())
             cleaned.append(
-                ZoneDef(zone.zone_id, name, polygon, zone.color_hex, float(zone.loiter_threshold_s))
+                ZoneDef(
+                    zone.zone_id,
+                    name,
+                    polygon,
+                    zone.color_hex,
+                    float(zone.loiter_threshold_s),
+                    zone.zone_type,
+                )
             )
 
         self.zones = cleaned
@@ -345,6 +389,7 @@ class EventEngine:
     def reset(self) -> None:
         """Forget all tracks and events (a new snapshot folder is used for the next run)."""
         self.events: list[SecurityEvent] = []
+        self.visits: list[ZoneVisitRecord] = []  # every zone, in order of confirmation
         self._tracks: dict[int, _TrackState] = {}
         self._counts: dict[str, dict[str, int]] = {
             zone.zone_id: {event_type: 0 for event_type in EVENT_TYPES} for zone in self.zones
@@ -357,6 +402,13 @@ class EventEngine:
         # Wall-clock time is used ONLY to name the snapshot folder, never for event logic.
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._run_dir = self.snapshot_dir / f"run_{stamp}_{uuid.uuid4().hex[:4]}"
+
+    def finalize(self, timestamp_s: float) -> None:
+        """Close the visits still in progress when a run ends. Raises no events."""
+        for record in self.visits:
+            if record.exit_s is None:
+                record.exit_s = max(record.entry_s, float(timestamp_s))
+                record.end_reason = END_RUN
 
     # ---------- queries ----------
     def counts(self, zone_id: str | None = None) -> dict[str, int]:
@@ -383,6 +435,11 @@ class EventEngine:
     def zone_status(self, timestamp_s: float) -> list[dict]:
         """One summary dict per zone (for dashboards): occupants and event counts."""
         occupants = self.occupants_by_zone(timestamp_s)
+        entries = {zone.zone_id: 0 for zone in self.zones}
+        exits = dict(entries)
+        for record in self.visits:
+            entries[record.zone_id] += 1
+            exits[record.zone_id] += not record.still_inside
         status = []
         for zone in self.zones:
             counts = self._counts[zone.zone_id]
@@ -391,10 +448,12 @@ class EventEngine:
                     "zone_id": zone.zone_id,
                     "name": zone.name,
                     "color_hex": zone.color_hex,
+                    "zone_type": zone.zone_type,
+                    "raises_alerts": zone.raises_alerts,
                     "threshold_s": zone.loiter_threshold_s,
                     "occupants": occupants[zone.zone_id],
-                    "entries": counts[EVENT_ENTRY],
-                    "exits": counts[EVENT_EXIT],
+                    "entries": entries[zone.zone_id],
+                    "exits": exits[zone.zone_id],
                     "loitering": counts[EVENT_LOITERING],
                 }
             )
@@ -473,6 +532,9 @@ class EventEngine:
             for zone in self.zones:
                 visit = track.zones.get(zone.zone_id)
                 if visit is not None and visit.inside and visit.entry_time is not None:
+                    self._close_visit(visit, track.last_seen, END_LOST)
+                    if not zone.raises_alerts:
+                        continue
                     dwell = track.last_seen - visit.entry_time
                     new_events.append(
                         self._make_event(
@@ -491,6 +553,24 @@ class EventEngine:
         return new_events
 
     # ---------- internals ----------
+    def _open_visit(self, visit: _ZoneVisit, zone: ZoneDef, track_id: int) -> None:
+        visit.record = ZoneVisitRecord(
+            visit_no=len(self.visits) + 1,
+            track_id=track_id,
+            zone_id=zone.zone_id,
+            zone_name=zone.name,
+            zone_type=zone.zone_type,
+            entry_s=visit.entry_time,
+        )
+        self.visits.append(visit.record)
+
+    @staticmethod
+    def _close_visit(visit: _ZoneVisit, exit_s: float, reason: str) -> None:
+        if visit.record is not None:
+            visit.record.exit_s = exit_s
+            visit.record.end_reason = reason
+            visit.record = None
+
     def _update_zone_visit(
         self,
         zone: ZoneDef,
@@ -524,37 +604,42 @@ class EventEngine:
                 visit.inside = True
                 visit.entry_time = visit.candidate_since
                 visit.loiter_fired = False
-                how = "entered" if visit.seen_outside else "was first observed inside"
-                events.append(
-                    self._make_event(
-                        EVENT_ENTRY,
-                        track_id,
-                        zone,
-                        visit.candidate_since,
-                        f"Person ID {track_id} {how} '{zone.name}'.",
-                        frame_bgr,
+                self._open_visit(visit, zone, track_id)
+                if zone.raises_alerts:
+                    how = "entered" if visit.seen_outside else "was first observed inside"
+                    events.append(
+                        self._make_event(
+                            EVENT_ENTRY,
+                            track_id,
+                            zone,
+                            visit.candidate_since,
+                            f"Person ID {track_id} {how} '{zone.name}'.",
+                            frame_bgr,
+                        )
                     )
-                )
             else:  # inside -> outside
-                dwell = visit.candidate_since - (visit.entry_time or visit.candidate_since)
+                dwell = visit.candidate_since - visit.entry_time
                 visit.inside = False
                 visit.entry_time = None
                 visit.loiter_fired = False  # the loitering timer restarts on the next entry
-                events.append(
-                    self._make_event(
-                        EVENT_EXIT,
-                        track_id,
-                        zone,
-                        visit.candidate_since,
-                        f"Person ID {track_id} left '{zone.name}' after {dwell:.1f} s inside.",
-                        frame_bgr,
+                self._close_visit(visit, visit.candidate_since, END_LEFT)
+                if zone.raises_alerts:
+                    events.append(
+                        self._make_event(
+                            EVENT_EXIT,
+                            track_id,
+                            zone,
+                            visit.candidate_since,
+                            f"Person ID {track_id} left '{zone.name}' after {dwell:.1f} s inside.",
+                            frame_bgr,
+                        )
                     )
-                )
 
         # Loitering: continuous time inside since the confirmed entry (one event per visit),
         # measured against THIS zone's own threshold.
         if (
-            visit.inside
+            zone.raises_alerts
+            and visit.inside
             and not visit.loiter_fired
             and visit.entry_time is not None
             and (t - visit.entry_time) >= zone.loiter_threshold_s

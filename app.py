@@ -1,13 +1,15 @@
-"""AI Sentinel: Phase 4.2 Streamlit interface.
+"""AI Sentinel: Streamlit interface.
 
-Video ingestion + YOLOv8n detection + ByteTrack tracking + multi-zone event engine,
-with a click-to-draw editor for any number of named, coloured zones.
+Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
+zone alerts, and zone analytics (occupancy, time per zone, movement between zones).
 """
 
 from __future__ import annotations
 
 import html
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import cv2
@@ -24,16 +26,19 @@ except ImportError:  # optional: the text-based polygon editor still works witho
     HAS_CLICK_CANVAS = False
 
 import config
+from database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
 from detector import (
     DEFAULT_CONFIDENCE,
     DEFAULT_IMGSZ,
     MODEL_NAME,
     DetectorError,
-    draw_detections,
     load_model,
     summarize_detections,
 )
 from event_engine import (
+    END_LEFT,
+    END_LOST,
+    END_RUN,
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_LOITERING,
@@ -48,7 +53,7 @@ from event_engine import (
     polygon_to_text,
     validate_polygon,
 )
-from tracker import reset_tracking, track_objects
+from pipeline import process_video
 from video_processor import (
     SUPPORTED_EXTENSIONS,
     VideoProcessingError,
@@ -57,6 +62,7 @@ from video_processor import (
     save_uploaded_video,
     validate_video,
 )
+from zone_analytics import find_movements, summarize_movements, summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
 VIDEOS_DIR = BASE_DIR / "videos"
@@ -67,6 +73,8 @@ config.ALERT_DIR.mkdir(parents=True, exist_ok=True)
 
 DISPLAY_MAX_WIDTH = 960  # annotated frames are downscaled to this width for the browser
 ZONE_CANVAS_WIDTH = 640  # width (px) of the clickable zone editor image
+ANALYTICS_REFRESH_S = 1.0  # how often the zone analytics tables are redrawn during a run
+DB_SAVE_INTERVAL_S = 5.0  # how often results are saved during a run
 
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
 
@@ -149,6 +157,7 @@ def new_stats() -> dict:
         "video_time_s": 0.0,
         "zone_status": [],  # one dict per zone: occupants and event counts
         "event_counts": {},  # totals over all zones
+        "db_error": "",
     }
 
 
@@ -178,7 +187,7 @@ if "det_state" not in st.session_state:
 
 # ---------- Zone state ----------
 # st.session_state.zones is the single source of truth: a list of dicts
-#   {"id", "name", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s"}.
+#   {"id", "name", "type", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s"}.
 # Widgets for the SELECTED zone are keyed by its id and write back into that zone's dict only,
 # so editing one zone never touches the others.
 def _new_zone_id() -> str:
@@ -202,10 +211,11 @@ def _next_zone_color() -> str:
     return config.ZONE_PALETTE_HEX[len(st.session_state.zones) % len(config.ZONE_PALETTE_HEX)]
 
 
-def _make_zone(name=None, points=None, color=None, loiter_s=None) -> dict:
+def _make_zone(name=None, points=None, color=None, loiter_s=None, zone_type=None) -> dict:
     return {
         "id": _new_zone_id(),
         "name": name or _next_zone_name(),
+        "type": zone_type if zone_type in config.ZONE_TYPES else config.DEFAULT_ZONE_TYPE,
         "points": [tuple(p) for p in (points or [])],
         "color": color or _next_zone_color(),
         "loiter_s": float(loiter_s if loiter_s is not None else config.LOITERING_THRESHOLD_S),
@@ -218,16 +228,56 @@ def _selected_zone() -> dict | None:
 
 
 def zones_load_defaults() -> None:
-    zones = []
-    for index, spec in enumerate(config.DEFAULT_ZONES):
-        zones.append(
+    _set_zones(
+        [
             _make_zone(
                 name=spec["name"],
                 points=spec["polygon"],
                 color=config.ZONE_PALETTE_HEX[index % len(config.ZONE_PALETTE_HEX)],
                 loiter_s=spec.get("loiter_threshold_s"),
+                zone_type=spec.get("type", "restricted"),
             )
+            for index, spec in enumerate(config.DEFAULT_ZONES)
+        ]
+    )
+
+
+@st.cache_resource
+def get_db() -> Database:
+    return Database(config.DB_PATH)
+
+
+def _load_saved_zones(camera: str) -> bool:
+    """Replace the zones on screen with the camera's saved ones. False if it has none."""
+    saved = get_db().load_zones(camera)
+    if saved:
+        _set_zones(
+            [_make_zone(z["name"], z["points"], z["color"], z["loiter_s"], z["type"]) for z in saved]
         )
+    return bool(saved)
+
+
+def camera_load_zones() -> None:
+    camera = st.session_state.get("camera_input", "").strip()
+    try:
+        if _load_saved_zones(camera):
+            st.session_state.zone_notice = ("success", f"Loaded the zones saved for '{camera}'.")
+        else:
+            st.session_state.zone_notice = ("warning", f"No zones are saved for '{camera}'.")
+    except sqlite3.Error as exc:
+        st.session_state.zone_notice = ("error", f"Could not load the zones: {exc}")
+
+
+def camera_save_zones() -> None:
+    camera = st.session_state.camera_name.strip()
+    try:
+        get_db().save_zones(camera, st.session_state.zones)
+        st.session_state.zone_notice = ("success", f"Saved the zones for '{camera}'.")
+    except (sqlite3.Error, ValueError) as exc:
+        st.session_state.zone_notice = ("error", f"Could not save the zones: {exc}")
+
+
+def _set_zones(zones: list[dict]) -> None:
     st.session_state.zones = zones
     st.session_state.selected_zone_id = zones[0]["id"] if zones else None
     st.session_state.zone_text_dirty = {z["id"] for z in zones}
@@ -267,7 +317,15 @@ def zone_clear() -> None:
 if "zones" not in st.session_state:
     st.session_state.zone_seq = 0
     st.session_state.zone_last_click = None
-    zones_load_defaults()
+    st.session_state.zone_notice = None
+    st.session_state.camera_name = config.DEFAULT_CAMERA
+    try:
+        has_saved_zones = _load_saved_zones(config.DEFAULT_CAMERA)
+    except sqlite3.Error as exc:
+        has_saved_zones = False
+        st.session_state.zone_notice = ("error", f"Could not load saved zones: {exc}")
+    if not has_saved_zones:
+        zones_load_defaults()
 
 
 def zone_polygon_problem(zone: dict) -> str | None:
@@ -377,10 +435,16 @@ def format_zone_lines(zone_status: list[dict]) -> str:
     lines = []
     for zone in zone_status:
         inside = ", ".join(f"#{pid} ({secs:.1f} s)" for pid, secs in zone["occupants"]) or "nobody"
+        loitering = (
+            f' · loitering {zone["loitering"]} (limit {zone["threshold_s"]:g} s)'
+            if zone["raises_alerts"]
+            else ""
+        )
         lines.append(
             f'<span style="color:{zone["color_hex"]}; font-size:1.2em">●</span> '
-            f'<b>{html.escape(zone["name"])}</b>: inside {inside} · entries {zone["entries"]} · '
-            f'exits {zone["exits"]} · loitering {zone["loitering"]} (limit {zone["threshold_s"]:g} s)'
+            f'<b>{html.escape(zone["name"])}</b> ({zone["zone_type"]}): '
+            f'{len(zone["occupants"])} inside: {inside} · '
+            f'entries {zone["entries"]} · exits {zone["exits"]}{loitering}'
         )
     return "<br>".join(lines)
 
@@ -398,8 +462,8 @@ def render_live_stats(ui: dict, stats: dict) -> None:
     ui["frames"].metric("Processed frames", f"{stats['processed']:,}")
 
     ui["inzone"].metric("People in zones", people_in_zones)
-    ui["entries"].metric("Zone entries (all zones)", event_counts.get(EVENT_ENTRY, 0))
-    ui["loiter"].metric("Loitering alerts (all zones)", event_counts.get(EVENT_LOITERING, 0))
+    ui["entries"].metric("Restricted/hazard entries", event_counts.get(EVENT_ENTRY, 0))
+    ui["loiter"].metric("Loitering alerts", event_counts.get(EVENT_LOITERING, 0))
     ui["vtime"].metric("Video time", format_timestamp(stats.get("video_time_s", 0.0)))
 
     avg_ms = stats["infer_total_ms"] / stats["processed"] if stats["processed"] else 0.0
@@ -442,6 +506,92 @@ def render_live_stats(ui: dict, stats: dict) -> None:
         ui["table"].caption("No detections in this frame.")
 
 
+def render_zone_analytics(container, engine, now_s: float, allow_download: bool = False) -> None:
+    """Show occupancy and time per zone, and movements between zones."""
+    with container.container():
+        st.markdown("#### Zone analytics")
+        if engine is None or not engine.zones:
+            st.caption("Occupancy, time per zone and movements appear here during analysis.")
+            return
+
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Zone": row["name"],
+                        "Type": row["zone_type"].capitalize(),
+                        "Inside now": row["inside_now"],
+                        "Peak inside": row["peak"],
+                        "Visits": row["visits"],
+                        "Track IDs": row["people"],
+                        "Total time": format_timestamp(row["total_s"]),
+                        "Average visit": format_timestamp(row["average_s"]),
+                        "Longest visit": format_timestamp(row["longest_s"]),
+                    }
+                    for row in summarize_zones(engine.zones, engine.visits, now_s)
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        names = {zone.zone_id: zone.name for zone in engine.zones}
+        movements = find_movements(engine.visits)
+        st.markdown("**Movement between zones**")
+        if movements:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "From": names[row["from_zone_id"]],
+                            "To": names[row["to_zone_id"]],
+                            "Times": row["count"],
+                            "Average travel (s)": round(row["average_travel_s"], 1),
+                        }
+                        for row in summarize_movements(movements)
+                    ]
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.caption("Nobody has moved from one zone to another yet.")
+
+        if not allow_download or not engine.visits:
+            return
+        end_labels = {
+            END_LEFT: "Left the zone",
+            END_LOST: "Tracking lost inside",
+            END_RUN: "Still inside at end",
+        }
+        with st.expander(f"Visit log ({len(engine.visits)} visits)"):
+            log = pd.DataFrame(
+                [
+                    {
+                        "Track ID": visit.track_id,
+                        "Zone": visit.zone_name,
+                        "Type": visit.zone_type.capitalize(),
+                        "Entered": format_timestamp(visit.entry_s),
+                        "Left": format_timestamp(visit.exit_s) if visit.exit_s is not None else "—",
+                        "Duration (s)": round(visit.duration_s(now_s), 1),
+                        "Ended": end_labels.get(visit.end_reason, "In progress"),
+                    }
+                    for visit in engine.visits
+                ]
+            )
+            st.dataframe(log, hide_index=True, use_container_width=True)
+            st.download_button(
+                "Download visit log (CSV)",
+                log.to_csv(index=False).encode("utf-8"),
+                file_name="ai_sentinel_visits.csv",
+                mime="text/csv",
+            )
+        st.caption(
+            "Times are per track ID, not per named person. If tracking loses someone, they may get "
+            "a new ID and their time is split between the two."
+        )
+
+
 def render_event_panel(container, engine, allow_download: bool = False) -> None:
     """Show the latest alerts (with snapshots) and the full event history."""
     with container.container():
@@ -449,7 +599,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
         if engine is None or not engine.events:
             st.caption(
                 "No security events yet. Events appear here when a tracked person enters "
-                "a zone."
+                "a restricted or hazard zone."
             )
             if engine is not None and engine.last_error:
                 st.warning(engine.last_error)
@@ -638,7 +788,35 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("Restricted Zones")
+    st.header("Camera & Zones")
+    st.session_state.camera_name = st.text_input(
+        "Camera name",
+        value=st.session_state.camera_name,
+        key="camera_input",
+        disabled=is_running,
+        help="Zones are saved per camera, and each run is stored under this name.",
+    )
+    camera_ok = bool(st.session_state.camera_name.strip())
+    if not camera_ok:
+        st.warning("Enter a camera name.")
+    st.button(
+        "Load saved zones",
+        on_click=camera_load_zones,
+        disabled=is_running or not camera_ok,
+        use_container_width=True,
+        help="Replaces the zones on screen with the ones saved for this camera.",
+    )
+    if st.session_state.zone_notice:
+        level, text = st.session_state.zone_notice
+        getattr(st, level)(text)
+        st.session_state.zone_notice = None
+    try:
+        saved_cameras = get_db().cameras_with_zones()
+    except sqlite3.Error:
+        saved_cameras = []
+    if saved_cameras:
+        st.caption("Cameras with saved zones: " + ", ".join(saved_cameras))
+
     zones = st.session_state.zones
     zone_ids = [z["id"] for z in zones]
     zone_labels = {z["id"]: (z["name"].strip() or "Unnamed zone") for z in zones}
@@ -683,6 +861,18 @@ with st.sidebar:
             selected_zone["name"] = name_input
             st.rerun()  # refresh the zone selector labels
 
+        selected_zone["type"] = st.selectbox(
+            "Zone type",
+            options=config.ZONE_TYPES,
+            index=config.ZONE_TYPES.index(selected_zone["type"]),
+            format_func=str.capitalize,
+            key=f"zone_type_{zone_id}",
+            disabled=is_running,
+            help="All zones measure occupancy, time and movement. Only restricted and hazard "
+            "zones raise alerts.",
+        )
+        raises_alerts = selected_zone["type"] in config.ALERT_ZONE_TYPES
+
         selected_zone["color"] = st.color_picker(
             "Zone colour",
             value=selected_zone["color"],
@@ -697,7 +887,7 @@ with st.sidebar:
                 value=float(selected_zone["loiter_s"]),
                 step=1.0,
                 key=f"zone_loiter_{zone_id}",
-                disabled=is_running,
+                disabled=is_running or not raises_alerts,
                 help="Continuous video time inside THIS zone before one LOITERING alert is raised.",
             )
         )
@@ -736,15 +926,27 @@ with st.sidebar:
             pd.DataFrame(
                 {
                     "Zone": [zone_labels[z["id"]] for z in zones],
-                    "Colour": [z["color"] for z in zones],
+                    "Type": [z["type"].capitalize() for z in zones],
                     "Corners": [len(z["points"]) for z in zones],
-                    "Loiter (s)": [f"{z['loiter_s']:g}" for z in zones],
+                    "Loiter (s)": [
+                        f"{z['loiter_s']:g}" if z["type"] in config.ALERT_ZONE_TYPES else "—" for z in zones
+                    ],
                     "Status": ["OK" if zone_polygon_problem(z) is None else "Incomplete" for z in zones],
                 }
             ),
             hide_index=True,
             use_container_width=True,
         )
+
+    # Drawn after the zone widgets, so it always saves the edits that are on screen.
+    if st.button(
+        "Save zones for this camera",
+        disabled=is_running or not camera_ok or bool(check_zones(zones)),
+        use_container_width=True,
+        help="Replaces the zones previously saved for this camera.",
+    ):
+        camera_save_zones()
+        st.rerun()  # show the result and refresh the list of saved cameras
 
     st.caption(
         "Settings are locked while processing. Press Stop to change them.\n\n"
@@ -880,7 +1082,7 @@ b_start, b_stop, b_reset, _ = st.columns([1, 1, 1, 3])
 b_start.button(
     "▶ Start tracking",
     on_click=start_detection,
-    disabled=is_running or not zones_ok,
+    disabled=is_running or not zones_ok or not camera_ok,
     type="primary",
     use_container_width=True,
 )
@@ -916,6 +1118,7 @@ ui = {
     "summary": st.empty(),
     "zones": st.empty(),
     "alerts": st.empty(),
+    "analytics": st.empty(),
     "table": st.empty(),
 }
 
@@ -927,9 +1130,13 @@ if det_state != "running":
     render_live_stats(ui, stats or new_stats())
 
     engine = st.session_state.get("det_engine")
-    render_event_panel(
-        ui["alerts"], engine, allow_download=det_state in ("finished", "stopped", "error")
+    run_ended = det_state in ("finished", "stopped", "error")
+    render_event_panel(ui["alerts"], engine, allow_download=run_ended)
+    render_zone_analytics(
+        ui["analytics"], engine, stats["video_time_s"] if stats else 0.0, allow_download=run_ended
     )
+    if stats and stats["db_error"]:
+        st.warning(f"The results of this run were not fully saved: {stats['db_error']}")
 
     if stats and stats["processed"] > 0 and det_state in ("finished", "stopped", "error"):
         with st.expander("Run summary", expanded=True):
@@ -942,10 +1149,13 @@ if det_state != "running":
                             [
                                 {
                                     "Zone": zone["name"],
+                                    "Type": zone["zone_type"].capitalize(),
                                     "Entries": zone["entries"],
                                     "Exits": zone["exits"],
                                     "Loitering alerts": zone["loitering"],
-                                    "Loiter limit (s)": f"{zone['threshold_s']:g}",
+                                    "Loiter limit (s)": f"{zone['threshold_s']:g}"
+                                    if zone["raises_alerts"]
+                                    else "—",
                                     "Still inside at end": ", ".join(f"#{pid}" for pid, _ in zone["occupants"])
                                     or "—",
                                 }
@@ -1009,8 +1219,6 @@ else:
         st.session_state.det_error = "The zone configuration is invalid: " + "; ".join(zone_problems)
         st.rerun()
 
-    reset_tracking(model)  # every run starts with a clean tracker (IDs restart at 1)
-
     try:
         zone_defs = [
             ZoneDef(
@@ -1019,6 +1227,7 @@ else:
                 polygon_norm=list(z["points"]),
                 color_hex=z["color"],
                 loiter_threshold_s=float(z["loiter_s"]),
+                zone_type=z["type"],
             )
             for z in st.session_state.zones
         ]
@@ -1034,66 +1243,74 @@ else:
         st.rerun()
     st.session_state.det_engine = engine  # fresh engine: no state carried over from earlier runs
     render_event_panel(ui["alerts"], engine)
+    render_zone_analytics(ui["analytics"], engine, 0.0)
 
     stats = st.session_state.det_stats
     total_frames = metadata["frame_count"]
     video_fps = metadata["fps"] or config.FALLBACK_FPS
     error_message = None
 
-    cap = cv2.VideoCapture(str(video_path))
+    run_id = None
     try:
-        if not cap.isOpened():
-            raise VideoProcessingError("Could not open the video for processing.")
+        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name)
+    except sqlite3.Error as exc:
+        stats["db_error"] = str(exc)  # analysis still works without the database
 
-        frame_idx = 0
-        start_time = time.perf_counter()
-        while True:
-            if not cap.grab():  # end of video or read failure
-                break
+    def save_results(status: str) -> None:
+        # Uses only local objects: it also runs while Streamlit is interrupting the script.
+        if run_id is None:
+            return
+        try:
+            get_db().save_run(run_id, status, stats["video_time_s"], engine.visits, engine.events)
+            stats["db_error"] = ""
+        except sqlite3.Error as exc:
+            stats["db_error"] = str(exc)
 
-            if frame_idx % frame_step == 0:
-                ok, frame = cap.retrieve()
-                if ok and frame is not None:
-                    t0 = time.perf_counter()
-                    detections = track_objects(model, frame, conf_threshold, imgsz, people_only)
-                    infer_ms = (time.perf_counter() - t0) * 1000.0
+    run_status = RUN_STOPPED  # kept when Streamlit interrupts the loop (Stop / Reset)
+    start_time = last_analytics = last_save = time.perf_counter()
+    frames = process_video(
+        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step
+    )
+    try:
+        with closing(frames):
+            for result in frames:
+                now = time.perf_counter()
+                display_rgb = to_display_rgb(result.annotated_bgr)
+                record_frame(
+                    stats,
+                    result.detections,
+                    result.infer_ms,
+                    result.frame_idx,
+                    total_frames,
+                    now - start_time,
+                    display_rgb,
+                )
+                stats["video_time_s"] = result.timestamp_s
+                stats["zone_status"] = engine.zone_status(result.timestamp_s)
+                stats["event_counts"] = engine.counts()
 
-                    annotated = draw_detections(frame, detections)
-                    engine.draw_zones(annotated)
+                if now - last_save >= DB_SAVE_INTERVAL_S:
+                    save_results(RUN_RUNNING)
+                    last_save = now
 
-                    # Event timing uses VIDEO time (frame index / fps), not processing time.
-                    timestamp_s = frame_idx / video_fps
-                    new_events = engine.update(detections, timestamp_s, annotated)
-
-                    display_rgb = to_display_rgb(annotated)
-                    record_frame(
-                        stats,
-                        detections,
-                        infer_ms,
-                        frame_idx,
-                        total_frames,
-                        time.perf_counter() - start_time,
-                        display_rgb,
-                    )
-                    stats["video_time_s"] = timestamp_s
-                    stats["zone_status"] = engine.zone_status(timestamp_s)
-                    stats["event_counts"] = engine.counts()
-
-                    frame_ph.image(display_rgb, channels="RGB", output_format="JPEG", use_container_width=True)
-                    progress_bar.progress(
-                        stats["progress"],
-                        text=f"Frame {frame_idx + 1:,} of {total_frames:,}",
-                    )
-                    render_live_stats(ui, stats)
-                    if new_events:
-                        render_event_panel(ui["alerts"], engine)
-
-            frame_idx += 1
+                frame_ph.image(display_rgb, channels="RGB", output_format="JPEG", use_container_width=True)
+                progress_bar.progress(
+                    stats["progress"], text=f"Frame {result.frame_idx + 1:,} of {total_frames:,}"
+                )
+                render_live_stats(ui, stats)
+                if result.new_events:
+                    render_event_panel(ui["alerts"], engine)
+                if now - last_analytics >= ANALYTICS_REFRESH_S:
+                    render_zone_analytics(ui["analytics"], engine, result.timestamp_s)
+                    last_analytics = now
+        run_status = RUN_FINISHED
     except (DetectorError, VideoProcessingError, ZoneConfigError, cv2.error) as exc:
         # DetectorError also covers TrackingError.
         error_message = str(exc)
+        run_status = RUN_ERROR
     finally:
-        cap.release()  # also runs when Streamlit interrupts the script (Stop / Reset)
+        engine.finalize(stats["video_time_s"])
+        save_results(run_status)
 
     if error_message:
         st.session_state.det_state = "error"

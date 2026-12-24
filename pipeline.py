@@ -1,0 +1,77 @@
+"""Frame-processing pipeline for AI Sentinel: read, track, evaluate zones, annotate.
+
+No Streamlit imports, so the same loop can later run in a background worker for live cameras.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import cv2
+import numpy as np
+
+from detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
+from event_engine import EventEngine, SecurityEvent
+from tracker import reset_tracking, track_objects
+from video_processor import VideoProcessingError
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ultralytics import YOLO
+
+
+@dataclass
+class FrameResult:
+    """Everything produced by one processed frame."""
+
+    frame_idx: int
+    timestamp_s: float  # VIDEO time (frame index / fps), not processing time
+    annotated_bgr: np.ndarray
+    detections: list[dict]
+    new_events: list[SecurityEvent]
+    infer_ms: float
+
+
+def process_video(
+    video_path: str | Path,
+    model: "YOLO",
+    engine: EventEngine,
+    fps: float,
+    conf: float = DEFAULT_CONFIDENCE,
+    imgsz: int = DEFAULT_IMGSZ,
+    people_only: bool = False,
+    frame_step: int = 1,
+) -> Iterator[FrameResult]:
+    """Yield one FrameResult per processed frame.
+
+    Wrap the generator in contextlib.closing() so the video is released at once when the
+    caller stops early.
+    """
+    reset_tracking(model)  # every run starts with a clean tracker (IDs restart at 1)
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        if not cap.isOpened():
+            raise VideoProcessingError("Could not open the video for processing.")
+        frame_idx = -1
+        while cap.grab():  # False at the end of the video or on a read failure
+            frame_idx += 1
+            if frame_idx % frame_step:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                continue
+
+            started = time.perf_counter()
+            detections = track_objects(model, frame, conf, imgsz, people_only)
+            infer_ms = (time.perf_counter() - started) * 1000.0
+
+            annotated = draw_detections(frame, detections)
+            engine.draw_zones(annotated)
+            timestamp_s = frame_idx / fps
+            new_events = engine.update(detections, timestamp_s, annotated)
+            yield FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
+    finally:
+        cap.release()

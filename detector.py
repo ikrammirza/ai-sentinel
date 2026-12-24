@@ -50,6 +50,18 @@ class DetectorError(Exception):
     """Raised when the model cannot be loaded or inference fails."""
 
 
+def _use_fast_cpu_path() -> None:
+    """Turn oneDNN off on CPUs without AVX2, where its convolutions are extremely slow.
+
+    Measured on an i3-3240 (PyTorch 2.16): one convolution took 760 ms with oneDNN and 30 ms
+    without it. CPUs with AVX2 or newer keep oneDNN.
+    """
+    import torch
+
+    if torch.backends.cpu.get_cpu_capability() == "DEFAULT":
+        torch.backends.mkldnn.set_flags(False)
+
+
 def load_model(model_path: str = MODEL_NAME) -> "YOLO":
     """Load the pretrained YOLOv8n model on CPU and warm it up.
 
@@ -64,6 +76,7 @@ def load_model(model_path: str = MODEL_NAME) -> "YOLO":
         ) from exc
 
     try:
+        _use_fast_cpu_path()
         model = YOLO(model_path)
         names = model.names  # dict: class id -> name
         for class_id, expected in TARGET_CLASSES.items():

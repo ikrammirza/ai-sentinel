@@ -29,12 +29,25 @@ BASE_DIR = Path(__file__).resolve().parent
 # Where event snapshots are saved (one sub-folder per processing run).
 ALERT_DIR = BASE_DIR / "outputs" / "alerts"
 
+# SQLite database with saved camera zones and the results of every run.
+DB_PATH = BASE_DIR / "outputs" / "sentinel.db"
+
+# Camera name used until another one is typed in the app.
+DEFAULT_CAMERA = "Camera 1"
+
 # ---------- Zones ----------
+# Every zone type is measured (occupancy, time, movement). Only ALERT_ZONE_TYPES also raise
+# entry, exit and loitering alerts.
+ZONE_TYPES: tuple[str, ...] = ("workstation", "walkway", "restricted", "hazard")
+ALERT_ZONE_TYPES: frozenset[str] = frozenset({"restricted", "hazard"})
+DEFAULT_ZONE_TYPE = "workstation"  # type given to zones added in the app
+
 # Zones loaded when the app starts (and by "Reset all zones to defaults").
 # Each zone needs a UNIQUE name. Colours are assigned automatically from ZONE_PALETTE_HEX.
 DEFAULT_ZONES: list[dict] = [
     {
         "name": "Restricted Zone A",
+        "type": "restricted",
         "polygon": [(0.55, 0.40), (0.95, 0.40), (0.95, 0.95), (0.55, 0.95)],
         "loiter_threshold_s": 10.0,
     },

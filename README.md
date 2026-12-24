@@ -2,9 +2,9 @@
 
 **Intelligent CCTV Surveillance & Activity Monitoring**
 
-AI Sentinel is a hackathon prototype that analyses uploaded CCTV footage on an ordinary CPU-only laptop. It detects people and a few object types, tracks each person with a unique ID, watches a restricted zone you draw on the video, and raises timestamped security events with snapshots in a Streamlit dashboard.
+AI Sentinel is a hackathon prototype that analyses uploaded CCTV footage on an ordinary CPU-only laptop. It detects people and a few object types, tracks each person with a unique ID, measures the zones you draw on the video, and raises timestamped security events with snapshots in a Streamlit dashboard.
 
-It uses **pretrained models only** (no training), runs **fully offline after the first model download**, and needs **no database, no GPU and no external services**.
+It uses **pretrained models only** (no training), runs **fully offline after the first model download**, and needs **no database server, no GPU and no external services** (results are stored in a local SQLite file).
 
 ---
 
@@ -15,11 +15,14 @@ It uses **pretrained models only** (no training), runs **fully offline after the
 | **Video ingestion** | Upload MP4, AVI or MOV. Validates the file (empty, corrupt, unsupported codec) and shows resolution, FPS, frame count and duration. |
 | **Detection** | YOLOv8n (COCO) detects people, bicycles, cars, motorcycles, buses, trucks, backpacks, handbags and suitcases, drawn with class labels and confidence. |
 | **Tracking** | ByteTrack (built into Ultralytics) gives each person a unique ID that is kept across consecutive frames while they remain trackable. |
-| **Restricted zone** | Draw a polygon by clicking corners on the first frame, or type normalized coordinates. The zone is drawn on every processed frame. |
+| **Zones** | Draw any number of polygons by clicking corners on the first frame, or type normalized coordinates. Each zone has a type: workstation, walkway, restricted or hazard. Zones can be saved per camera. |
+| **Zone analytics** | For every zone: people inside now, peak, visits, total, average and longest time. Also counts movements between zones and offers a visit log as CSV. |
 | **Event engine** | Raises `RESTRICTED_AREA_ENTRY`, `RESTRICTED_AREA_EXIT` and `LOITERING` events, each with track ID, zone name, **video** timestamp, description and a snapshot. |
 | **Dashboard** | Live annotated video, progress, tracked-people count, people inside the zone, inference time, processing FPS, alert cards, event history table and CSV download. |
 
 ### Events
+
+Only **restricted** and **hazard** zones raise events. Workstations and walkways are measured without alerts.
 
 | Event | When it is raised |
 |---|---|
@@ -57,7 +60,10 @@ YOLOv8n detection  ──►  ByteTrack (persistent IDs)
 ```
 ai-sentinel/
 ├── app.py                  # Streamlit dashboard (UI and processing loop)
-├── config.py               # Default zone, thresholds, snapshot settings
+├── config.py               # Default zones, zone types, thresholds, snapshot settings
+├── pipeline.py             # Frame loop: read, track, evaluate zones, annotate
+├── zone_analytics.py       # Occupancy, time per zone, movement between zones
+├── database.py             # SQLite storage: camera zones, runs, visits, events
 ├── detector.py             # YOLOv8n loading, detection, box drawing
 ├── tracker.py              # ByteTrack tracking via Ultralytics
 ├── event_engine.py         # Zone logic, events, snapshots, zone drawing
@@ -67,6 +73,7 @@ ai-sentinel/
 ├── README.md
 ├── videos/                 # Uploaded videos are saved here
 └── outputs/
+    ├── sentinel.db         # Saved zones and run results
     └── alerts/             # Event snapshots, one sub-folder per run
 ```
 
@@ -190,6 +197,8 @@ streamlit run app.py --server.maxUploadSize 500
    | Process every Nth frame | 1 analyses every frame (best for tracking). Higher is faster but IDs are less stable. |
    | Inference size | Smaller is faster on CPU but may miss small or distant objects. |
    | Track people only | Detects and tracks only people (faster, cleaner IDs). |
+   | Camera name | Zones are saved and loaded per camera, and runs are stored under this name. |
+   | Zone type | Restricted and hazard zones raise alerts; workstations and walkways are only measured. |
    | Zone name | Label shown on the video and in events (use plain English letters). |
    | Loitering threshold | Seconds of continuous presence in the zone before one `LOITERING` event (default 10). |
 
@@ -233,8 +242,10 @@ To change the **defaults** that load when the app starts, edit `config.py`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ZONE_NAME` | `"Restricted Zone A"` | Default zone name. |
-| `ZONE_POLYGON_NORMALIZED` | lower-right rectangle | Default zone corners. |
+| `DEFAULT_ZONES` | one restricted zone | Zones loaded when none are saved for the default camera. |
+| `ALERT_ZONE_TYPES` | restricted, hazard | Zone types that raise events. |
+| `DEFAULT_CAMERA` | `"Camera 1"` | Camera name used at start-up. |
+| `DB_PATH` | `outputs/sentinel.db` | SQLite database file. |
 | `LOITERING_THRESHOLD_S` | `10.0` | Default loitering threshold (video seconds). |
 | `TRANSITION_FRAMES` | `3` | Consecutive processed frames needed to confirm entering or leaving. Filters jitter at the zone edge. Use `1` to react to every frame. |
 | `LOST_TRACK_TIMEOUT_S` | `2.0` | A person inside the zone whose ID is not seen for this long is closed with an exit event (exit not observed). |
@@ -308,7 +319,8 @@ This feeds simulated tracked people through the event engine and checks: one ent
   - An ID switch inside the zone ends one visit and starts another, which resets the loitering timer.
   - A person first seen already inside the zone gets an entry event worded "first observed inside".
   - People still inside when the video ends do not get an exit event.
-  - Only one zone is supported, and the app does not check for self-crossing polygons.
+  - The app does not check for self-crossing polygons.
+  - Time and movement are per track ID, so an ID switch splits a person's time and hides a movement.
 - **Timestamps** are `frame index ÷ FPS`. They are accurate for constant-frame-rate CCTV footage but can drift on variable-frame-rate videos.
 - **Zone editor:** corners are added by clicking, and you cannot drag existing corners. Use Undo or edit the numbers.
 - **One browser session at a time:** the model and tracker are shared across sessions.
