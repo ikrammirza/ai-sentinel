@@ -32,6 +32,7 @@ EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT, EVENT_LOITERING)
 # Workstation rules. They appear in counts() only once they have occurred.
 EVENT_INACTIVITY = "INACTIVITY"
 EVENT_UNATTENDED = "WORKSTATION_UNATTENDED"
+EVENT_UNDERSTAFFED = "WORKSTATION_UNDERSTAFFED"
 NO_PERSON = 0  # track_id of events that are not about a person (ByteTrack IDs start at 1)
 
 # Why a visit ended.
@@ -249,8 +250,11 @@ class ZoneDef:
     color_hex: str = "#FFC800"
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
     zone_type: str = "restricted"
-    inactive_limit_s: float = 0.0  # 0 = rule off; checked by activity.ActivityMonitor
-    unattended_limit_s: float = 0.0  # 0 = rule off
+    # Workstation settings, used by workforce.StationMonitor. A limit of 0 turns the rule off.
+    inactive_limit_s: float = 0.0
+    unattended_limit_s: float = 0.0
+    work_type: str = config.DEFAULT_WORK_TYPE
+    crew_size: int = 1  # workers expected at the same time
 
     @property
     def raises_alerts(self) -> bool:
@@ -304,6 +308,10 @@ class ZoneVisitRecord:
     entry_s: float
     exit_s: float | None = None
     end_reason: str | None = None
+    # Used to recognise a person who was lost and comes back under a new track ID.
+    appeared_inside: bool = False  # first seen inside, not seen walking in
+    first_box: tuple[int, int, int, int] | None = None
+    last_box: tuple[int, int, int, int] | None = None
 
     @property
     def still_inside(self) -> bool:
@@ -372,6 +380,10 @@ class EventEngine:
                 )
             if min(zone.inactive_limit_s, zone.unattended_limit_s) < 0:
                 raise ZoneConfigError(f"Zone '{name}': rule limits cannot be negative.")
+            if zone.work_type not in config.WORK_TYPE_IDLE_S:
+                raise ZoneConfigError(f"Zone '{name}': unknown work type '{zone.work_type}'.")
+            if zone.crew_size < 1:
+                raise ZoneConfigError(f"Zone '{name}': at least 1 worker must be expected.")
             if zone.zone_type not in config.ZONE_TYPES:
                 raise ZoneConfigError(f"Zone '{name}': unknown zone type '{zone.zone_type}'.")
             hex_to_bgr(zone.color_hex)  # validates the colour
@@ -391,6 +403,8 @@ class EventEngine:
                     zone.zone_type,
                     float(zone.inactive_limit_s),
                     float(zone.unattended_limit_s),
+                    zone.work_type,
+                    int(zone.crew_size),
                 )
             )
 
@@ -408,8 +422,6 @@ class EventEngine:
         self._counts: dict[str, dict[str, int]] = {
             zone.zone_id: {event_type: 0 for event_type in EVENT_TYPES} for zone in self.zones
         }
-        self._empty_since: dict[str, float | None] = {}  # None = somebody is inside
-        self._unattended_alerted: set[str] = set()
         self._event_counter = 0
         self._geometry_size: tuple[int, int] | None = None
         self._geom: dict[str, tuple[list[tuple[float, float]], np.ndarray]] = {}
@@ -539,6 +551,10 @@ class EventEngine:
             # The SAME track ID is checked against EVERY zone, each with its own state.
             for zone in self.zones:
                 new_events.extend(self._update_zone_visit(zone, track, track_id, foot, t, frame_bgr))
+                record = track.zones[zone.zone_id].record
+                if record is not None:
+                    record.first_box = record.first_box or det["bbox"]
+                    record.last_box = det["bbox"]
 
         # IDs that were not seen in this frame (no people, or the track disappeared).
         for track_id in [tid for tid in self._tracks if tid not in seen]:
@@ -566,7 +582,6 @@ class EventEngine:
                     )
             del self._tracks[track_id]
 
-        new_events.extend(self._check_unattended(t, frame_bgr))
         return new_events
 
     def raise_event(
@@ -582,40 +597,6 @@ class EventEngine:
         return self._make_event(event_type, track_id, zone, timestamp_s, description, frame_bgr)
 
     # ---------- internals ----------
-    def _check_unattended(self, t: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
-        """One alert each time a zone stays empty longer than its unattended limit."""
-        events: list[SecurityEvent] = []
-        for zone in self.zones:
-            if zone.unattended_limit_s <= 0:
-                continue
-            occupied = any(
-                zone.zone_id in track.zones and track.zones[zone.zone_id].inside
-                for track in self._tracks.values()
-            )
-            if occupied:
-                self._empty_since[zone.zone_id] = None
-                self._unattended_alerted.discard(zone.zone_id)
-                continue
-            since = self._empty_since.get(zone.zone_id)
-            if since is None:
-                exits = [v.exit_s for v in self.visits if v.zone_id == zone.zone_id and v.exit_s is not None]
-                since = max(exits, default=t)
-                self._empty_since[zone.zone_id] = since
-            if t - since >= zone.unattended_limit_s and zone.zone_id not in self._unattended_alerted:
-                self._unattended_alerted.add(zone.zone_id)
-                events.append(
-                    self._make_event(
-                        EVENT_UNATTENDED,
-                        NO_PERSON,
-                        zone,
-                        t,
-                        f"'{zone.name}' has been empty for {t - since:.1f} s (limit "
-                        f"{zone.unattended_limit_s:g} s, since {format_timestamp(since)}).",
-                        frame_bgr,
-                    )
-                )
-        return events
-
     def _open_visit(self, visit: _ZoneVisit, zone: ZoneDef, track_id: int) -> None:
         visit.record = ZoneVisitRecord(
             visit_no=len(self.visits) + 1,
@@ -624,6 +605,7 @@ class EventEngine:
             zone_name=zone.name,
             zone_type=zone.zone_type,
             entry_s=visit.entry_time,
+            appeared_inside=not visit.seen_outside,
         )
         self.visits.append(visit.record)
 

@@ -17,13 +17,18 @@ from dataclasses import dataclass, field
 import numpy as np
 
 import config
-from event_engine import EVENT_INACTIVITY, EventEngine, SecurityEvent, ZoneVisitRecord, format_timestamp
+from event_engine import ZoneVisitRecord
 
 STANDING = "standing"
 WALKING = "walking"
 SITTING = "sitting"
 UNKNOWN = "unknown"
 ACTIVITIES = (STANDING, WALKING, SITTING, UNKNOWN)
+
+# Movement states.
+MOVING = "moving"
+STILL = "still"
+HIDDEN = "hidden"  # arms not visible, so working and idle look the same
 
 # COCO keypoint indices.
 _SHOULDERS = (5, 6)
@@ -56,6 +61,16 @@ class ActivitySegment:
 
 
 @dataclass
+class MotionPeriod:
+    """A period in which one person was moving, still, or could not be judged."""
+
+    track_id: int
+    state: str
+    start_s: float
+    end_s: float
+
+
+@dataclass
 class _Sample:
     t: float
     posture: str | None
@@ -68,13 +83,14 @@ class _Sample:
 class _TrackActivity:
     last_seen: float
     segment: ActivitySegment
+    motion: MotionPeriod
     samples: deque[_Sample] = field(default_factory=deque)
     posture: str | None = None  # last posture with clear evidence
     posture_t: float = 0.0
     pending: str | None = None  # activity waiting to be confirmed
     pending_since: float = 0.0
-    still_since: float | None = None
-    alerted: bool = False
+    pending_motion: str | None = None
+    pending_motion_since: float = 0.0
 
 
 def _body(keypoints: np.ndarray) -> tuple[np.ndarray, np.ndarray, float] | None:
@@ -130,12 +146,11 @@ def classify_posture(keypoints: np.ndarray, frame_height: int) -> str | None:
 
 
 class ActivityMonitor:
-    """Follows every tracked person's activity and raises INACTIVITY alerts through the
-    EventEngine for zones with an inactivity limit. Call update() after EventEngine.update()."""
+    """Follows the activity and the movement of every tracked person."""
 
-    def __init__(self, engine: EventEngine) -> None:
-        self.engine = engine
+    def __init__(self) -> None:
         self.segments: list[ActivitySegment] = []
+        self.motion: list[MotionPeriod] = []
         self._tracks: dict[int, _TrackActivity] = {}
 
     # ---------- queries ----------
@@ -144,13 +159,13 @@ class ActivityMonitor:
         return {
             track_id: (
                 track.segment.activity,
-                track.last_seen - track.still_since if track.still_since is not None else 0.0,
+                track.last_seen - track.motion.start_s if track.motion.state == STILL else 0.0,
             )
             for track_id, track in self._tracks.items()
         }
 
     # ---------- main entry point ----------
-    def update(self, detections: list[dict], timestamp_s: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
+    def update(self, detections: list[dict], timestamp_s: float, frame_height: int) -> None:
         t = float(timestamp_s)
         for track_id in [
             tid for tid, track in self._tracks.items() if t - track.last_seen >= config.LOST_TRACK_TIMEOUT_S
@@ -163,10 +178,11 @@ class ActivityMonitor:
                 continue
             track = self._tracks.get(track_id)
             if track is None:
-                track = _TrackActivity(t, self._new_segment(track_id, UNKNOWN, t))
+                motion = MotionPeriod(track_id, HIDDEN, t, t)
+                self.motion.append(motion)
+                track = _TrackActivity(t, self._new_segment(track_id, UNKNOWN, t), motion)
                 self._tracks[track_id] = track
-            self._update_track(track, keypoints, t, frame_bgr.shape[0])
-        return self._check_inactivity(t, frame_bgr)
+            self._update_track(track, keypoints, t, frame_height)
 
     # ---------- internals ----------
     def _new_segment(self, track_id: int, activity: str, start_s: float) -> ActivitySegment:
@@ -191,13 +207,9 @@ class ActivityMonitor:
         speed = self._speed(track.samples)
         self._set_activity(track, self._observe(track, speed, t), t)
 
-        if self._is_still(track.samples, speed):
-            if track.still_since is None:
-                track.still_since = track.samples[0].t
+        self._set_motion(track, self._observe_motion(track.samples, speed), t)
+        if track.motion.state == STILL:
             track.segment.inactive_s += elapsed
-        else:
-            track.still_since = None
-            track.alerted = False
 
     @staticmethod
     def _speed(samples: deque[_Sample]) -> float | None:
@@ -244,43 +256,36 @@ class ActivityMonitor:
         track.segment.end_s = t
 
     @staticmethod
-    def _is_still(samples: deque[_Sample], speed: float | None) -> bool:
-        """True only when an arm is visible and neither the arms nor the body move."""
-        if speed is None or speed >= config.STILL_BODY_SPEED:
-            return False
+    def _observe_motion(samples: deque[_Sample], speed: float | None) -> str:
+        if speed is None:
+            return HIDDEN
+        if speed >= config.STILL_BODY_SPEED:
+            return MOVING
         arms = np.stack([s.arms for s in samples])
         visible = ~np.isnan(arms).any(axis=(0, 2))
         if not visible.any():
-            return False  # cannot see the hands: working and idle look the same
+            return HIDDEN
         spread = np.sqrt(arms[:, visible].var(axis=0).sum(axis=1)).max()
-        return bool(spread / np.median([s.torso for s in samples]) < config.STILL_ARM_SPREAD)
+        return STILL if spread / np.median([s.torso for s in samples]) < config.STILL_ARM_SPREAD else MOVING
 
-    def _check_inactivity(self, t: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
-        events: list[SecurityEvent] = []
-        occupants = self.engine.occupants_by_zone(t)
-        for zone in self.engine.zones:
-            if zone.inactive_limit_s <= 0:
-                continue
-            for track_id, inside_s in occupants[zone.zone_id]:
-                track = self._tracks.get(track_id)
-                if track is None or track.last_seen != t or track.still_since is None or track.alerted:
-                    continue
-                still_s = min(inside_s, t - track.still_since)
-                if still_s >= zone.inactive_limit_s:
-                    track.alerted = True  # one alert until the person moves again
-                    events.append(
-                        self.engine.raise_event(
-                            EVENT_INACTIVITY,
-                            track_id,
-                            zone,
-                            t,
-                            f"Person ID {track_id} has not moved for {still_s:.1f} s in '{zone.name}' "
-                            f"(limit {zone.inactive_limit_s:g} s, {track.segment.activity}, since "
-                            f"{format_timestamp(t - still_s)}).",
-                            frame_bgr,
-                        )
-                    )
-        return events
+    def _set_motion(self, track: _TrackActivity, state: str, t: float) -> None:
+        period = track.motion
+        period.end_s = t
+        if state == period.state:
+            track.pending_motion = None
+            return
+        if state != track.pending_motion:
+            track.pending_motion, track.pending_motion_since = state, t
+        since = track.pending_motion_since
+        if t - since < config.MOTION_CONFIRM_S:
+            return
+        track.pending_motion = None
+        if period.state == HIDDEN and since - period.start_s < config.ACTIVITY_WINDOW_S:
+            period.state = state  # the start-up period belongs to the first known state
+            return
+        period.end_s = since
+        track.motion = MotionPeriod(period.track_id, state, since, t)
+        self.motion.append(track.motion)
 
 
 # --------------------------------------------------------------------------------------

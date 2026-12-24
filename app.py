@@ -1,8 +1,8 @@
 """AI Sentinel: Streamlit interface.
 
 Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
-zone alerts, zone analytics (occupancy, time per zone, movement between zones) and activity
-analysis (standing, walking, sitting, inactivity).
+zone alerts, zone analytics, activity analysis and the work status of each station's crew.
+Workers, shifts and crews are managed in pages/1_Workers_and_Shifts.py.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import html
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, time as clock_time
 from pathlib import Path
 
 import altair as alt
@@ -57,6 +58,7 @@ from event_engine import (
     EVENT_INACTIVITY,
     EVENT_LOITERING,
     EVENT_UNATTENDED,
+    EVENT_UNDERSTAFFED,
     EventEngine,
     ZoneConfigError,
     ZoneDef,
@@ -69,6 +71,7 @@ from event_engine import (
     validate_polygon,
 )
 from pipeline import process_video
+from ui_theme import CUSTOM_CSS
 from video_processor import (
     SUPPORTED_EXTENSIONS,
     VideoProcessingError,
@@ -77,6 +80,7 @@ from video_processor import (
     save_uploaded_video,
     validate_video,
 )
+from workforce import Schedule, StationMonitor, join_visits
 from zone_analytics import find_movements, summarize_movements, summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -94,37 +98,6 @@ DB_SAVE_INTERVAL_S = 5.0  # how often results are saved during a run
 
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
 
-CUSTOM_CSS = """
-<style>
-[data-testid="stAppViewContainer"], [data-testid="stHeader"] { background-color: #0a1128; }
-[data-testid="stSidebar"] { background-color: #0d1633; }
-html, body, [class*="css"], .stMarkdown, p, label, span { color: #dbe4ff; }
-h1, h2, h3, h4 { color: #ffffff !important; }
-[data-testid="stMetric"] {
-    background: #121c3d; border: 1px solid #22305f;
-    border-radius: 10px; padding: 14px 18px;
-}
-[data-testid="stMetricLabel"] p { color: #8fa3d6 !important; }
-[data-testid="stMetricValue"] { color: #ffffff; }
-[data-testid="stFileUploader"] section { background: #121c3d; border: 1px dashed #3a4d8f; }
-.stButton > button, .stDownloadButton > button {
-    background: #121c3d; color: #ffffff; border: 1px solid #3a4d8f; border-radius: 8px;
-}
-.stButton > button p, .stDownloadButton > button p { color: inherit !important; }
-.stButton > button:hover:not(:disabled) { border-color: #5bc0ff; color: #5bc0ff; }
-.stButton > button:disabled { opacity: 0.4; }
-.stButton > button[kind="primary"] { background: #1f6feb; border-color: #1f6feb; }
-.sentinel-subtitle { color: #8fa3d6; margin-top: -10px; }
-.status-pill {
-    display: inline-block; padding: 6px 16px; border-radius: 999px;
-    font-weight: 600; font-size: 0.85rem; border: 1px solid;
-}
-.status-standby    { color: #ffc857; border-color: #ffc857; background: rgba(255,200,87,0.10); }
-.status-ready      { color: #3ddc97; border-color: #3ddc97; background: rgba(61,220,151,0.10); }
-.status-processing { color: #5bc0ff; border-color: #5bc0ff; background: rgba(91,192,255,0.10); }
-.status-error      { color: #ff5c7a; border-color: #ff5c7a; background: rgba(255,92,122,0.10); }
-</style>
-"""
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 STATUS_LABELS = {
@@ -140,6 +113,7 @@ EVENT_ICONS = {
     EVENT_EXIT: "🚪",
     EVENT_INACTIVITY: "💤",
     EVENT_UNATTENDED: "🪑",
+    EVENT_UNDERSTAFFED: "👥",
 }
 
 # Checked for colour-blind separation and contrast on the app's dark background.
@@ -193,6 +167,7 @@ def reset_detection() -> None:
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # event-engine state is discarded with the run
     st.session_state.det_monitor = None
+    st.session_state.det_stations = None
 
 
 def start_detection() -> None:
@@ -200,6 +175,7 @@ def start_detection() -> None:
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # a fresh engine is created when the run starts
     st.session_state.det_monitor = None
+    st.session_state.det_stations = None
     st.session_state.det_state = "running"
 
 
@@ -216,7 +192,7 @@ if "det_state" not in st.session_state:
 # ---------- Zone state ----------
 # st.session_state.zones is the single source of truth: a list of dicts
 #   {"id", "name", "type", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s",
-#    "inactive_s", "unattended_s"}.
+#    "inactive_s", "unattended_s", "work_type", "crew_size"}. The last four are for workstations.
 # Widgets for the SELECTED zone are keyed by its id and write back into that zone's dict only,
 # so editing one zone never touches the others.
 def _new_zone_id() -> str:
@@ -246,8 +222,10 @@ def _make_zone(
     color=None,
     loiter_s=None,
     zone_type=None,
-    inactive_s=config.WORKSTATION_INACTIVE_S,
-    unattended_s=config.WORKSTATION_UNATTENDED_S,
+    inactive_s=config.WORK_TYPE_IDLE_S[config.DEFAULT_WORK_TYPE],
+    unattended_s=config.STATION_AWAY_S,
+    work_type=config.DEFAULT_WORK_TYPE,
+    crew_size=1,
 ) -> dict:
     return {
         "id": _new_zone_id(),
@@ -258,6 +236,8 @@ def _make_zone(
         "loiter_s": float(loiter_s if loiter_s is not None else config.LOITERING_THRESHOLD_S),
         "inactive_s": float(inactive_s),
         "unattended_s": float(unattended_s),
+        "work_type": work_type if work_type in config.WORK_TYPE_IDLE_S else config.DEFAULT_WORK_TYPE,
+        "crew_size": int(crew_size),
     }
 
 
@@ -292,9 +272,7 @@ def _load_saved_zones(camera: str) -> bool:
     if saved:
         _set_zones(
             [
-                _make_zone(
-                    z["name"], z["points"], z["color"], z["loiter_s"], z["type"], z["inactive_s"], z["unattended_s"]
-                )
+                _make_zone(zone_type=z["type"], **{key: value for key, value in z.items() if key != "type"})
                 for z in saved
             ]
         )
@@ -325,6 +303,14 @@ def _set_zones(zones: list[dict]) -> None:
     st.session_state.zones = zones
     st.session_state.selected_zone_id = zones[0]["id"] if zones else None
     st.session_state.zone_text_dirty = {z["id"] for z in zones}
+
+
+def work_type_changed(zone_id: str) -> None:
+    """Give the zone the idle limit that suits its new type of work."""
+    zone = next(z for z in st.session_state.zones if z["id"] == zone_id)
+    zone["work_type"] = st.session_state[f"zone_work_{zone_id}"]
+    zone["inactive_s"] = config.WORK_TYPE_IDLE_S[zone["work_type"]]
+    st.session_state.pop(f"zone_inactive_{zone_id}", None)  # redraw the box with the new value
 
 
 def zone_add() -> None:
@@ -619,11 +605,12 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
             END_LOST: "Tracking lost inside",
             END_RUN: "Still inside at end",
         }
-        with st.expander(f"Visit log ({len(engine.visits)} visits)"):
+        presences = join_visits(engine.visits)
+        with st.expander(f"Entry and exit log ({len(presences)} visits)"):
             log = pd.DataFrame(
                 [
                     {
-                        "Track ID": visit.track_id,
+                        "Track ID": visit.ids_label,
                         "Zone": visit.zone_name,
                         "Type": visit.zone_type.capitalize(),
                         "Entered": format_timestamp(visit.entry_s),
@@ -631,7 +618,7 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
                         "Duration (s)": round(visit.duration_s(now_s), 1),
                         "Ended": end_labels.get(visit.end_reason, "In progress"),
                     }
-                    for visit in engine.visits
+                    for visit in presences
                 ]
             )
             st.dataframe(log, hide_index=True, use_container_width=True)
@@ -644,6 +631,63 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
         st.caption(
             "Times are per track ID, not per named person. If tracking loses someone, they may get "
             "a new ID and their time is split between the two."
+        )
+
+
+def load_crews(camera: str, shift) -> dict[str, list[str]]:
+    """Lower-case zone name -> names of the workers assigned to it in this shift."""
+    crews: dict[str, list[str]] = {}
+    if shift is None:
+        return crews
+    try:
+        for row in get_db().load_assignments(shift.shift_id):
+            if row["camera"].lower() == camera.strip().lower():
+                crews.setdefault(row["zone"].lower(), []).append(row["worker"])
+    except sqlite3.Error:
+        pass  # the names are extra information; the station figures do not depend on them
+    return crews
+
+
+def render_stations(container, stations: StationMonitor | None, crews: dict, now_s: float) -> None:
+    """Work status and worker time for every workstation."""
+    with container.container():
+        st.markdown("#### Workstations")
+        if stations is None:
+            st.caption("Crew status appears here during analysis.")
+            return
+        if not stations.stations:
+            st.caption("No workstation zones. Set a zone's type to Workstation to follow its crew.")
+            return
+        rows = stations.status(now_s)
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Station": row.zone.name,
+                        "Work": row.zone.work_type.capitalize(),
+                        "Status": row.label,
+                        "Present": f"{row.present} of {row.zone.crew_size}",
+                        "Active now": row.active,
+                        "Possibly idle now": row.idle,
+                        "Can't tell now": row.unclear,
+                        "Attendance": f"{row.attendance:.0%}" if row.attendance is not None else "—",
+                        "Active": format_timestamp(row.active_s),
+                        "Possibly idle": format_timestamp(row.idle_s),
+                        "Can't tell": format_timestamp(row.unclear_s),
+                        "Away": format_timestamp(row.away_s),
+                        "Break": format_timestamp(row.break_s),
+                        "Crew": ", ".join(crews.get(row.zone.name.lower(), [])) or "—",
+                    }
+                    for row in rows
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.caption(
+            "Times are worker time: two people present for 5 minutes count as 10. The camera counts people but "
+            "does not know who they are, so figures belong to the whole crew. 'Possibly idle' means no "
+            "movement was seen for the station's limit; check before acting on it."
         )
 
 
@@ -983,6 +1027,31 @@ with st.sidebar:
     )
 
     st.divider()
+    st.header("Shift")
+    try:
+        shifts = get_db().load_shifts()
+    except sqlite3.Error as exc:
+        shifts = []
+        st.warning(f"Could not load the shifts: {exc}")
+    use_shifts = st.checkbox(
+        "Apply shift and break times",
+        value=False,
+        disabled=is_running or not shifts,
+        help="Breaks and off-shift time are not counted as away and raise no alerts. Add shifts on the "
+        "'Workers and Shifts' page.",
+    )
+    recorded_at = None
+    if use_shifts and shifts:
+        date_col, time_col = st.columns(2)
+        recorded_at = datetime.combine(
+            date_col.date_input("Recorded on", key="recorded_date", disabled=is_running),
+            time_col.time_input(
+                "Start time", value=clock_time(9, 0), step=60, key="recorded_time", disabled=is_running
+            ),
+        )
+    schedule = Schedule(shifts, recorded_at)
+
+    st.divider()
     st.header("Camera & Zones")
     st.session_state.camera_name = st.text_input(
         "Camera name",
@@ -1088,31 +1157,57 @@ with st.sidebar:
         )
 
         if selected_zone["type"] == "workstation":
-            selected_zone["inactive_s"] = float(
+            work_types = list(config.WORK_TYPE_IDLE_S)
+            st.selectbox(
+                "Type of work",
+                options=work_types,
+                index=work_types.index(selected_zone["work_type"]),
+                format_func={"computer": "Computer / design", "machine": "Machine", "tools": "Tools"}.get,
+                key=f"zone_work_{zone_id}",
+                on_change=work_type_changed,
+                args=(zone_id,),
+                disabled=is_running,
+                help="Computer: being at the desk is active. Machine: being at the machine is active until "
+                "nothing moves for the idle limit. Tools: hands must be visible and moving.",
+            )
+            selected_zone["crew_size"] = int(
                 st.number_input(
-                    "Inactivity alert (seconds, 0 = off)",
-                    min_value=0.0,
-                    max_value=36000.0,
-                    value=float(selected_zone["inactive_s"]),
-                    step=5.0,
-                    key=f"zone_inactive_{zone_id}",
-                    disabled=is_running or not analyse_activity,
-                    help="Alert when a worker inside does not move for this long. Only judged while "
-                    "at least one arm is visible. Needs 'Analyse activity'.",
+                    "Workers expected",
+                    min_value=1,
+                    max_value=100,
+                    value=selected_zone["crew_size"],
+                    key=f"zone_crew_{zone_id}",
+                    disabled=is_running,
+                    help="How many should be here at the same time. Use a lower number if the camera cannot "
+                    "see all of them at once.",
                 )
             )
-            selected_zone["unattended_s"] = float(
+            selected_zone["unattended_s"] = 60.0 * float(
                 st.number_input(
-                    "Unattended alert (seconds, 0 = off)",
+                    "Alert when workers are away for (minutes, 0 = off)",
                     min_value=0.0,
-                    max_value=36000.0,
-                    value=float(selected_zone["unattended_s"]),
-                    step=5.0,
+                    max_value=600.0,
+                    value=selected_zone["unattended_s"] / 60.0,
+                    step=0.5,
                     key=f"zone_unattended_{zone_id}",
                     disabled=is_running,
-                    help="Alert when nobody is in this workstation for this long.",
                 )
             )
+            if selected_zone["work_type"] == "computer":
+                st.caption("No idle limit for computer work: sitting still is normal there.")
+            else:
+                selected_zone["inactive_s"] = 60.0 * float(
+                    st.number_input(
+                        "Possibly idle after no movement for (minutes, 0 = off)",
+                        min_value=0.0,
+                        max_value=600.0,
+                        value=selected_zone["inactive_s"] / 60.0,
+                        step=0.5,
+                        key=f"zone_inactive_{zone_id}",
+                        disabled=is_running or not analyse_activity,
+                        help="Judged only while an arm is visible. Needs 'Analyse activity'.",
+                    )
+                )
 
         # Keep the polygon text box in sync with the clicked corners. This must happen BEFORE the
         # text_area below is created (Streamlit forbids changing a widget's value afterwards).
@@ -1339,6 +1434,7 @@ ui = {
     "vtime": event_cols[3].empty(),
     "summary": st.empty(),
     "zones": st.empty(),
+    "stations": st.empty(),
     "alerts": st.empty(),
     "analytics": st.empty(),
     "activity": st.empty(),
@@ -1353,6 +1449,13 @@ if det_state != "running":
     render_live_stats(ui, stats or new_stats())
 
     engine = st.session_state.get("det_engine")
+    if stats:
+        now_s = stats["video_time_s"]
+        station_monitor = st.session_state.get("det_stations")
+        shift_now = station_monitor.schedule.at(now_s)[1] if station_monitor else None
+        render_stations(
+            ui["stations"], station_monitor, load_crews(st.session_state.camera_name, shift_now), now_s
+        )
     run_ended = det_state in ("finished", "stopped", "error")
     render_event_panel(ui["alerts"], engine, allow_download=run_ended)
     render_zone_analytics(
@@ -1460,6 +1563,8 @@ else:
                 zone_type=z["type"],
                 inactive_limit_s=z["inactive_s"] if z["type"] == "workstation" else 0.0,
                 unattended_limit_s=z["unattended_s"] if z["type"] == "workstation" else 0.0,
+                work_type=z["work_type"],
+                crew_size=z["crew_size"],
             )
             for z in st.session_state.zones
         ]
@@ -1474,8 +1579,12 @@ else:
         st.session_state.det_error = f"Invalid zone configuration: {exc}"
         st.rerun()
     st.session_state.det_engine = engine  # fresh engine: no state carried over from earlier runs
-    monitor = ActivityMonitor(engine) if analyse_activity else None
+    monitor = ActivityMonitor() if analyse_activity else None
+    stations = StationMonitor(engine, monitor, schedule)
     st.session_state.det_monitor = monitor
+    st.session_state.det_stations = stations
+    crews = load_crews(st.session_state.camera_name, schedule.at(0.0)[1])
+    render_stations(ui["stations"], stations, crews, 0.0)
     render_event_panel(ui["alerts"], engine)
     render_zone_analytics(ui["analytics"], engine, 0.0)
     render_activity(ui["activity"], engine, monitor, 0.0)
@@ -1487,7 +1596,7 @@ else:
 
     run_id = None
     try:
-        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name)
+        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name, schedule.started_at)
     except sqlite3.Error as exc:
         stats["db_error"] = str(exc)  # analysis still works without the database
 
@@ -1503,6 +1612,7 @@ else:
                 engine.visits,
                 engine.events,
                 monitor.segments if monitor else None,
+                stations.status(stats["video_time_s"]),
             )
             stats["db_error"] = ""
         except sqlite3.Error as exc:
@@ -1511,7 +1621,7 @@ else:
     run_status = RUN_STOPPED  # kept when Streamlit interrupts the loop (Stop / Reset)
     start_time = last_analytics = last_save = time.perf_counter()
     frames = process_video(
-        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor
+        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor, stations
     )
     try:
         with closing(frames):
@@ -1544,6 +1654,7 @@ else:
                 if result.new_events:
                     render_event_panel(ui["alerts"], engine)
                 if now - last_analytics >= ANALYTICS_REFRESH_S:
+                    render_stations(ui["stations"], stations, crews, result.timestamp_s)
                     render_zone_analytics(ui["analytics"], engine, result.timestamp_s)
                     render_activity(ui["activity"], engine, monitor, result.timestamp_s)
                     last_analytics = now

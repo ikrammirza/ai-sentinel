@@ -19,6 +19,7 @@ from detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
 from event_engine import EventEngine, SecurityEvent
 from tracker import reset_tracking, track_objects
 from video_processor import VideoProcessingError
+from workforce import StationMonitor
 
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
@@ -46,6 +47,7 @@ def process_video(
     people_only: bool = False,
     frame_step: int = 1,
     monitor: ActivityMonitor | None = None,
+    stations: StationMonitor | None = None,
 ) -> Iterator[FrameResult]:
     """Yield one FrameResult per processed frame. A monitor needs a pose model.
 
@@ -80,7 +82,9 @@ def process_video(
             timestamp_s = frame_idx / fps
             new_events = engine.update(detections, timestamp_s, annotated)
             if monitor is not None:
-                new_events = new_events + monitor.update(detections, timestamp_s, annotated)
+                monitor.update(detections, timestamp_s, frame.shape[0])
+            if stations is not None:
+                new_events = new_events + stations.update(timestamp_s, annotated)
             yield FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
     finally:
         cap.release()

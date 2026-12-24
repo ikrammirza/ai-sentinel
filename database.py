@@ -1,4 +1,4 @@
-"""SQLite storage for AI Sentinel: cameras, their zones, and the results of each run.
+"""SQLite storage for AI Sentinel: cameras, zones, workers, shifts, and the results of each run.
 
 Uses only the standard library. A connection is opened per operation, so one Database object
 can be shared between Streamlit sessions.
@@ -10,11 +10,12 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 
 from activity import ActivitySegment
 from event_engine import SecurityEvent, ZoneVisitRecord
+from workforce import Shift, StationStatus
 
 RUN_RUNNING = "running"
 RUN_FINISHED = "finished"
@@ -38,6 +39,8 @@ CREATE TABLE IF NOT EXISTS zones (
     loiter_s REAL NOT NULL,
     inactive_s REAL NOT NULL DEFAULT 0,
     unattended_s REAL NOT NULL DEFAULT 0,
+    work_type TEXT NOT NULL DEFAULT 'machine',
+    crew_size INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (camera_id, position)
 );
 CREATE TABLE IF NOT EXISTS runs (
@@ -80,6 +83,39 @@ CREATE TABLE IF NOT EXISTS activities (
     inactive_s REAL NOT NULL,
     PRIMARY KEY (run_id, segment_no)
 );
+CREATE TABLE IF NOT EXISTS workers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    code TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS shifts (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    breaks TEXT NOT NULL
+);
+-- A worker has one station per shift. Stations are found by camera and zone name.
+CREATE TABLE IF NOT EXISTS assignments (
+    shift_id INTEGER NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
+    worker_id INTEGER NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+    camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+    zone_name TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (shift_id, worker_id)
+);
+CREATE TABLE IF NOT EXISTS station_totals (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    zone_name TEXT NOT NULL,
+    work_type TEXT NOT NULL,
+    crew_size INTEGER NOT NULL,
+    active_s REAL NOT NULL,
+    idle_s REAL NOT NULL,
+    unclear_s REAL NOT NULL,
+    away_s REAL NOT NULL,
+    break_s REAL NOT NULL,
+    expected_s REAL NOT NULL,
+    PRIMARY KEY (run_id, zone_name)
+);
 """
 
 
@@ -89,11 +125,16 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
-            # Databases created before activity rules existed lack these columns.
-            existing = {row["name"] for row in conn.execute("PRAGMA table_info(zones)")}
-            for column in ("inactive_s", "unattended_s"):
-                if column not in existing:
-                    conn.execute(f"ALTER TABLE zones ADD COLUMN {column} REAL NOT NULL DEFAULT 0")
+            # Columns that databases from earlier versions lack.
+            for table, column, definition in (
+                ("zones", "inactive_s", "REAL NOT NULL DEFAULT 0"),
+                ("zones", "unattended_s", "REAL NOT NULL DEFAULT 0"),
+                ("zones", "work_type", "TEXT NOT NULL DEFAULT 'machine'"),
+                ("zones", "crew_size", "INTEGER NOT NULL DEFAULT 1"),
+                ("runs", "recorded_at", "TEXT"),  # local clock time at the start of the video
+            ):
+                if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -130,7 +171,7 @@ class Database:
             conn.execute("DELETE FROM zones WHERE camera_id = ?", (camera_id,))
             conn.executemany(
                 "INSERT INTO zones (camera_id, position, name, zone_type, polygon, color, loiter_s, "
-                "inactive_s, unattended_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "inactive_s, unattended_s, work_type, crew_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         camera_id,
@@ -142,6 +183,8 @@ class Database:
                         z["loiter_s"],
                         z["inactive_s"],
                         z["unattended_s"],
+                        z["work_type"],
+                        z["crew_size"],
                     )
                     for i, z in enumerate(zones)
                 ],
@@ -164,17 +207,103 @@ class Database:
                 "loiter_s": row["loiter_s"],
                 "inactive_s": row["inactive_s"],
                 "unattended_s": row["unattended_s"],
+                "work_type": row["work_type"],
+                "crew_size": row["crew_size"],
             }
             for row in rows
         ]
 
+    # ---------- workers, shifts and assignments ----------
+    @staticmethod
+    def _delete_missing(conn: sqlite3.Connection, table: str, kept_ids: list[int]) -> None:
+        for row in conn.execute(f"SELECT id FROM {table}").fetchall():
+            if row["id"] not in kept_ids:
+                conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
+
+    def load_workers(self) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute("SELECT id, name, code FROM workers ORDER BY name")]
+
+    def save_workers(self, workers: list[dict]) -> None:
+        """Replace the worker list. Rows with an id are updated; missing workers are deleted
+        together with their assignments."""
+        with self._connect() as conn:
+            self._delete_missing(conn, "workers", [w["id"] for w in workers if w["id"]])
+            for worker in workers:
+                values = (worker["name"].strip(), worker["code"].strip())
+                if worker["id"]:
+                    conn.execute("UPDATE workers SET name = ?, code = ? WHERE id = ?", (*values, worker["id"]))
+                else:
+                    conn.execute("INSERT INTO workers (name, code) VALUES (?, ?)", values)
+
+    def load_shifts(self) -> list[Shift]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM shifts ORDER BY start_time, name").fetchall()
+        return [
+            Shift(
+                row["id"],
+                row["name"],
+                time.fromisoformat(row["start_time"]),
+                time.fromisoformat(row["end_time"]),
+                tuple((time.fromisoformat(a), time.fromisoformat(b)) for a, b in json.loads(row["breaks"])),
+            )
+            for row in rows
+        ]
+
+    def save_shifts(self, shifts: list[Shift]) -> None:
+        """Replace the shifts. shift_id 0 means new; missing shifts lose their assignments."""
+        with self._connect() as conn:
+            self._delete_missing(conn, "shifts", [s.shift_id for s in shifts if s.shift_id])
+            for shift in shifts:
+                breaks = json.dumps([[a.isoformat(), b.isoformat()] for a, b in shift.breaks])
+                values = (shift.name.strip(), shift.start.isoformat(), shift.end.isoformat(), breaks)
+                if shift.shift_id:
+                    conn.execute(
+                        "UPDATE shifts SET name = ?, start_time = ?, end_time = ?, breaks = ? WHERE id = ?",
+                        (*values, shift.shift_id),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO shifts (name, start_time, end_time, breaks) VALUES (?, ?, ?, ?)", values
+                    )
+
+    def load_assignments(self, shift_id: int) -> list[dict]:
+        """Dicts with worker_id, worker, camera and zone for one shift."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT a.worker_id, w.name AS worker, c.name AS camera, a.zone_name AS zone "
+                "FROM assignments a JOIN workers w ON w.id = a.worker_id "
+                "JOIN cameras c ON c.id = a.camera_id WHERE a.shift_id = ? ORDER BY w.name",
+                (shift_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_crew(self, shift_id: int, camera: str, zone: str, worker_ids: list[int]) -> None:
+        """Set the crew of one station. Workers assigned elsewhere in this shift are moved."""
+        with self._connect() as conn:
+            camera_id = self._camera_id(conn, camera)
+            conn.execute(
+                "DELETE FROM assignments WHERE shift_id = ? AND camera_id = ? AND zone_name = ?",
+                (shift_id, camera_id, zone),
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO assignments (shift_id, worker_id, camera_id, zone_name) VALUES (?, ?, ?, ?)",
+                [(shift_id, worker_id, camera_id, zone) for worker_id in worker_ids],
+            )
+
     # ---------- runs ----------
-    def start_run(self, camera: str, video_name: str) -> int:
+    def start_run(self, camera: str, video_name: str, recorded_at: datetime | None = None) -> int:
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._connect() as conn:
             cursor = conn.execute(
-                "INSERT INTO runs (camera_id, video_name, started_at, status) VALUES (?, ?, ?, ?)",
-                (self._camera_id(conn, camera), video_name, started_at, RUN_RUNNING),
+                "INSERT INTO runs (camera_id, video_name, started_at, status, recorded_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    self._camera_id(conn, camera),
+                    video_name,
+                    started_at,
+                    RUN_RUNNING,
+                    recorded_at.isoformat() if recorded_at else None,
+                ),
             )
             return cursor.lastrowid
 
@@ -186,6 +315,7 @@ class Database:
         visits: list[ZoneVisitRecord],
         events: list[SecurityEvent],
         activities: list[ActivitySegment] | None = None,
+        stations: list[StationStatus] | None = None,
     ) -> None:
         """Store the run's current results. Safe to call repeatedly while it is running."""
         with self._connect() as conn:
@@ -212,5 +342,23 @@ class Database:
                 [
                     (run_id, a.segment_no, a.track_id, a.activity, a.start_s, a.end_s, a.inactive_s)
                     for a in activities or []
+                ],
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO station_totals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        run_id,
+                        s.zone.name,
+                        s.zone.work_type,
+                        s.zone.crew_size,
+                        s.active_s,
+                        s.idle_s,
+                        s.unclear_s,
+                        s.away_s,
+                        s.break_s,
+                        s.expected_s,
+                    )
+                    for s in stations or []
                 ],
             )
