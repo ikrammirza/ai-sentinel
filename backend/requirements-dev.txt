@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+# Real PostgreSQL 16 as a pip package, used when DATABASE_URL is not set.
+pgserver>=0.1.4
