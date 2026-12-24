@@ -11,6 +11,7 @@ import html
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, time as clock_time
 from pathlib import Path
 
@@ -311,6 +312,44 @@ def work_type_changed(zone_id: str) -> None:
     zone["work_type"] = st.session_state[f"zone_work_{zone_id}"]
     zone["inactive_s"] = config.WORK_TYPE_IDLE_S[zone["work_type"]]
     st.session_state.pop(f"zone_inactive_{zone_id}", None)  # redraw the box with the new value
+
+
+@dataclass(frozen=True)
+class CameraClip:
+    """A clip recorded on the Cameras page, usable like an uploaded file."""
+
+    camera: str
+    path: Path
+
+    @property
+    def name(self) -> str:
+        return f"{self.camera}.mp4"
+
+    def getvalue(self) -> bytes:
+        return self.path.read_bytes()
+
+
+def camera_clips() -> list[CameraClip]:
+    try:
+        cameras = get_db().load_cameras()
+    except sqlite3.Error:
+        return []
+    clips = [CameraClip(camera.name, config.CLIP_DIR / f"{camera.camera_id}.mp4") for camera in cameras]
+    return [clip for clip in clips if clip.path.is_file()]
+
+
+def clip_chosen() -> None:
+    """Work on the zones of the camera the clip came from."""
+    clip = st.session_state.camera_clip
+    if clip is None:
+        return
+    st.session_state.camera_name = clip.camera
+    st.session_state.pop("camera_input", None)  # redraw the name box with the new value
+    try:
+        if not _load_saved_zones(clip.camera):
+            _set_zones([])  # another camera's zones would not fit this view
+    except sqlite3.Error as exc:
+        st.session_state.zone_notice = ("error", f"Could not load the zones: {exc}")
 
 
 def zone_add() -> None:
@@ -887,6 +926,17 @@ uploaded = st.file_uploader(
     type=[ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS],
     help="Supported formats: MP4, AVI, MOV",
 )
+clips = camera_clips()
+if uploaded is None and clips:
+    uploaded = st.selectbox(
+        "Or use a clip from a camera",
+        options=[None, *clips],
+        format_func=lambda clip: "Choose a camera" if clip is None else clip.camera,
+        key="camera_clip",
+        on_change=clip_chosen,
+        help="Record clips on the Cameras page. Draw the zones here and save them; live monitoring uses "
+        "them within a few seconds.",
+    )
 
 if uploaded is None:
     reset_detection()
@@ -1554,18 +1604,7 @@ else:
 
     try:
         zone_defs = [
-            ZoneDef(
-                zone_id=z["id"],
-                name=z["name"].strip(),
-                polygon_norm=list(z["points"]),
-                color_hex=z["color"],
-                loiter_threshold_s=float(z["loiter_s"]),
-                zone_type=z["type"],
-                inactive_limit_s=z["inactive_s"] if z["type"] == "workstation" else 0.0,
-                unattended_limit_s=z["unattended_s"] if z["type"] == "workstation" else 0.0,
-                work_type=z["work_type"],
-                crew_size=z["crew_size"],
-            )
+            ZoneDef.from_settings(z["id"], z)
             for z in st.session_state.zones
         ]
         engine = EventEngine(

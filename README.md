@@ -20,6 +20,7 @@ It uses **pretrained models only** (no training), runs **fully offline after the
 | **Activity analysis** | Estimates standing, walking, sitting or unknown for each tracked person from body keypoints (YOLOv8n-pose), plus time without movement. Shows a timeline, time per person and per zone, and a CSV log. |
 | **Station crews** | For each workstation: how many of the expected workers are present, active, possibly idle or away, with attendance and worker time. Rules depend on the type of work (computer, machine, tools). |
 | **Workers and shifts** | A page to list workers, set shifts with breaks, and assign a crew to each station. Breaks and off-shift time raise no alerts. |
+| **Live cameras** | Any number of RTSP, HTTP or USB cameras, analysed by a background service that reconnects by itself and keeps running with the browser closed. Camera passwords are encrypted by Windows and stay on the PC. |
 | **Event engine** | Raises `RESTRICTED_AREA_ENTRY`, `RESTRICTED_AREA_EXIT` and `LOITERING` events, each with track ID, zone name, **video** timestamp, description and a snapshot. |
 | **Dashboard** | Live annotated video, progress, tracked-people count, people inside the zone, inference time, processing FPS, alert cards, event history table and CSV download. |
 
@@ -69,10 +70,13 @@ ai-sentinel/
 ├── config.py               # Default zones, zone types, thresholds, snapshot settings
 ├── pipeline.py             # Frame loop: read, track, evaluate zones, annotate
 ├── activity.py             # Standing/walking/sitting, inactivity, activity summaries
+├── cameras.py              # Camera addresses, passwords, connection test, streaming
+├── service.py              # Background service that analyses all live cameras
 ├── workforce.py            # Shifts, crews, work status and station alerts
 ├── ui_theme.py             # Shared page styling
 ├── pages/
-│   └── 1_Workers_and_Shifts.py
+│   ├── 1_Workers_and_Shifts.py
+│   └── 2_Cameras.py
 ├── zone_analytics.py       # Occupancy, time per zone, movement between zones
 ├── database.py             # SQLite storage: camera zones, runs, visits, events
 ├── detector.py             # YOLOv8n loading, detection, box drawing
@@ -218,6 +222,18 @@ streamlit run app.py --server.maxUploadSize 500
 5. When processing ends, review the **Run summary** (zone counts, person track log) and download the **event history as CSV**.
 
 Settings and the zone editor are locked while a run is in progress, because changing them would restart processing. Press Stop first.
+
+---
+
+## Live monitoring
+
+1. On the **Cameras** page, enter the name, RTSP address, user name and password, press **Test connection**, then **Save camera**. Prefer the camera's *sub stream*. For a test, use the path of a video file as the address; it plays in a loop.
+2. Choose the saved camera and press **Record 10 s clip**.
+3. On the main page, choose the clip, draw the zones and press **Save zones for this camera**.
+4. Add shifts and crews on **Workers and Shifts**.
+5. Back on **Cameras**, press **Start monitoring**. You can close the browser; the PC must stay on.
+
+Changes to cameras, zones or shifts take effect within a few seconds. Each connection period is stored as one run; time without a signal is not counted as absence. The service writes `outputs/service.log`. It can also be started with `python service.py`. It does not start by itself after a restart of the PC.
 
 ---
 

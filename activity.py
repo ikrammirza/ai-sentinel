@@ -148,7 +148,13 @@ def classify_posture(keypoints: np.ndarray, frame_height: int) -> str | None:
 class ActivityMonitor:
     """Follows the activity and the movement of every tracked person."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        window_s: float = config.ACTIVITY_WINDOW_S,
+        lost_timeout_s: float = config.LOST_TRACK_TIMEOUT_S,
+    ) -> None:
+        self.window_s = window_s
+        self.lost_timeout_s = lost_timeout_s
         self.segments: list[ActivitySegment] = []
         self.motion: list[MotionPeriod] = []
         self._tracks: dict[int, _TrackActivity] = {}
@@ -164,11 +170,15 @@ class ActivityMonitor:
             for track_id, track in self._tracks.items()
         }
 
+    def current_segment_numbers(self) -> set[int]:
+        """Segments that may still change."""
+        return {track.segment.segment_no for track in self._tracks.values()}
+
     # ---------- main entry point ----------
     def update(self, detections: list[dict], timestamp_s: float, frame_height: int) -> None:
         t = float(timestamp_s)
         for track_id in [
-            tid for tid, track in self._tracks.items() if t - track.last_seen >= config.LOST_TRACK_TIMEOUT_S
+            tid for tid, track in self._tracks.items() if t - track.last_seen >= self.lost_timeout_s
         ]:
             del self._tracks[track_id]
 
@@ -201,7 +211,7 @@ class ActivityMonitor:
             arms = (keypoints[_ARMS, :2] - shoulder).astype(float)
             arms[keypoints[_ARMS, 2] < _MIN_ARM_CONF] = np.nan
             track.samples.append(_Sample(t, classify_posture(keypoints, frame_height), hip, torso, arms))
-        while track.samples and t - track.samples[0].t > config.ACTIVITY_WINDOW_S:
+        while track.samples and t - track.samples[0].t > self.window_s:
             track.samples.popleft()
 
         speed = self._speed(track.samples)
@@ -211,10 +221,9 @@ class ActivityMonitor:
         if track.motion.state == STILL:
             track.segment.inactive_s += elapsed
 
-    @staticmethod
-    def _speed(samples: deque[_Sample]) -> float | None:
+    def _speed(self, samples: deque[_Sample]) -> float | None:
         """Movement of the hips in torso lengths per second, or None with too little data."""
-        if len(samples) < 3 or samples[-1].t - samples[0].t < config.ACTIVITY_WINDOW_S * 0.6:
+        if len(samples) < 3 or samples[-1].t - samples[0].t < self.window_s * 0.6:
             return None
         items = list(samples)
         third = max(1, len(items) // 3)  # averaging both ends suppresses keypoint jitter
@@ -248,7 +257,7 @@ class ActivityMonitor:
         if t - track.pending_since < config.ACTIVITY_CONFIRM_S:
             return
         track.pending = None
-        if segment.activity == UNKNOWN and track.pending_since - segment.start_s < config.ACTIVITY_WINDOW_S:
+        if segment.activity == UNKNOWN and track.pending_since - segment.start_s < self.window_s:
             segment.activity = activity  # the start-up period belongs to the first known activity
             return
         segment.end_s = track.pending_since
@@ -280,7 +289,7 @@ class ActivityMonitor:
         if t - since < config.MOTION_CONFIRM_S:
             return
         track.pending_motion = None
-        if period.state == HIDDEN and since - period.start_s < config.ACTIVITY_WINDOW_S:
+        if period.state == HIDDEN and since - period.start_s < self.window_s:
             period.state = state  # the start-up period belongs to the first known state
             return
         period.end_s = since

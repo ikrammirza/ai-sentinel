@@ -102,6 +102,35 @@ PASSING_BY_S = 10.0  # people count as present (from their entry) after staying 
 REJOIN_GAP_S = 10.0  # a lost person who reappears within this time is the same visit...
 REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person heights)
 
+# ---------- Live cameras ----------
+LIVE_DIR = BASE_DIR / "outputs" / "live"  # newest picture of each camera
+CLIP_DIR = BASE_DIR / "outputs" / "clips"  # short clips for drawing zones
+SERVICE_LOG = BASE_DIR / "outputs" / "service.log"
+SERVICE_LOCK = BASE_DIR / "outputs" / "service.lock"
+
+LIVE_IMGSZ = 416  # analysis size; 640 sees smaller people but takes about twice as long
+LIVE_MAX_FPS = 3.0  # per camera; more adds little for standing, sitting or working
+LIVE_ACTIVITY_WINDOW_S = 4.0  # longer than for videos, because there are fewer pictures per second
+LIVE_MIN_FPS = 0.8  # below this, movement cannot be judged in that window
+LIVE_TRANSITION_FRAMES = 2
+LIVE_LOST_TRACK_TIMEOUT_S = 5.0
+LIVE_SAVE_INTERVAL_S = 5.0  # how often results and status are saved
+LIVE_PICTURE_INTERVAL_S = 2.0
+LIVE_PICTURE_WIDTH = 960
+EMPTY_CHANGE_LEVEL = 12  # brightness change (0-255) that wakes up an empty scene
+EMPTY_RECHECK_S = 5.0  # an empty scene is analysed at least this often
+
+LARGE_PICTURE_WIDTH = 1280  # wider pictures cost a lot of computing time without better results
+SUB_STREAM_HINT = "Use the camera's sub stream: large pictures slow down all cameras."
+
+CAMERA_TIMEOUT_S = 8.0
+CAMERA_RETRY_S = (1.0, 3.0, 5.0, 10.0)  # waiting times between connection attempts
+SIGNAL_LOST_S = 10.0  # no picture for this long ends the session
+SERVICE_REFRESH_S = 3.0  # how often the service looks for changed settings
+CLIP_SECONDS = 10.0
+CLIP_FPS = 8.0
+CLIP_MAX_WIDTH = 1280
+
 # ---------- Snapshots ----------
 SNAPSHOT_MAX_WIDTH = 1280
 SNAPSHOT_JPEG_QUALITY = 85

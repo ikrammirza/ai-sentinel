@@ -35,13 +35,22 @@ class TrackingError(DetectorError):
     """Raised when tracking inference fails."""
 
 
-def reset_tracking(model: "YOLO") -> None:
-    """Forget all existing tracks so the next run starts again from ID 1.
+def _id_counter():
+    """Ultralytics keeps ONE person-ID counter for all trackers in the process."""
+    from ultralytics.trackers.basetrack import BaseTrack
+
+    return BaseTrack
+
+
+def reset_tracking(model: "YOLO", restart_ids: bool = True) -> None:
+    """Forget all existing tracks so the next run starts again from ID 1. Use restart_ids=False
+    when other cameras are being tracked in the same process.
 
     Best effort and safe to call before the first track() call. The tracker object is
     reset in place: rebuilding the predictor would register Ultralytics' tracking
     callbacks a second time and make the tracker update twice per frame.
     """
+    last_id = _id_counter()._count
     predictor = getattr(model, "predictor", None)
     trackers = getattr(predictor, "trackers", None) or []
     for index, tracker in enumerate(trackers):
@@ -50,12 +59,7 @@ def reset_tracking(model: "YOLO") -> None:
         else:  # very old Ultralytics: build a fresh tracker with the same settings
             trackers[index] = type(tracker)(args=tracker.args, frame_rate=30)
 
-    try:  # the ID counter is class-level state
-        from ultralytics.trackers.basetrack import BaseTrack
-
-        BaseTrack.reset_id()
-    except Exception:
-        pass
+    _id_counter()._count = 0 if restart_ids else last_id
 
 
 def track_objects(
@@ -78,6 +82,7 @@ def track_objects(
 
     classes = [PERSON_CLASS_ID] if people_only or model.task == "pose" else list(TARGET_CLASSES)
 
+    last_id = _id_counter()._count
     try:
         results = model.track(
             frame_bgr,
@@ -91,6 +96,10 @@ def track_objects(
         )
     except Exception as exc:
         raise TrackingError(f"YOLO tracking failed: {exc}") from exc
+    finally:
+        # Creating a tracker restarts the shared counter, which could give a new person on another
+        # camera an ID that is still in use there.
+        _id_counter()._count = max(_id_counter()._count, last_id)
 
     if not results:
         return []

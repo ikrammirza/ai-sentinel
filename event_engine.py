@@ -256,6 +256,23 @@ class ZoneDef:
     work_type: str = config.DEFAULT_WORK_TYPE
     crew_size: int = 1  # workers expected at the same time
 
+    @classmethod
+    def from_settings(cls, zone_id: str, zone: dict) -> "ZoneDef":
+        """Build a zone from its saved settings (see Database.load_zones)."""
+        station = zone["type"] == "workstation"
+        return cls(
+            zone_id=zone_id,
+            name=zone["name"].strip(),
+            polygon_norm=list(zone["points"]),
+            color_hex=zone["color"],
+            loiter_threshold_s=float(zone["loiter_s"]),
+            zone_type=zone["type"],
+            inactive_limit_s=zone["inactive_s"] if station else 0.0,
+            unattended_limit_s=zone["unattended_s"] if station else 0.0,
+            work_type=zone["work_type"],
+            crew_size=zone["crew_size"],
+        )
+
     @property
     def raises_alerts(self) -> bool:
         return self.zone_type in config.ALERT_ZONE_TYPES

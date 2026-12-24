@@ -293,8 +293,13 @@ class StationMonitor:
     and ActivityMonitor.update(). Without an ActivityMonitor only presence is judged."""
 
     def __init__(
-        self, engine: EventEngine, monitor: ActivityMonitor | None = None, schedule: Schedule | None = None
+        self,
+        engine: EventEngine,
+        monitor: ActivityMonitor | None = None,
+        schedule: Schedule | None = None,
+        check_s: float = config.STATION_CHECK_S,
     ) -> None:
+        self.check_s = check_s
         self.engine = engine
         self.monitor = monitor
         self.schedule = schedule or Schedule()
@@ -344,9 +349,9 @@ class StationMonitor:
         return result
 
     def update(self, timestamp_s: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
-        """Raise the alerts that became due. Checks once per STATION_CHECK_S of video time."""
+        """Raise the alerts that became due. Checks once per check_s of video time."""
         t = float(timestamp_s)
-        if not self.stations or t - self._last_check < config.STATION_CHECK_S:
+        if not self.stations or t - self._last_check < self.check_s:
             return []
         self._last_check = t
         if self.schedule.at(t)[0] != WORK:
@@ -398,7 +403,7 @@ class StationMonitor:
                 continue
             periods = [p for tid in presence.track_ids for p in motion.get(tid, [])]
             idle = split_presence(zone, presence, periods, t)[IDLE]
-            if not idle or t - idle[-1][1] > config.STATION_CHECK_S:
+            if not idle or t - idle[-1][1] > self.check_s:
                 continue
             since = max(idle[-1][0], work_since)
             if t - since >= zone.inactive_limit_s and self._once(

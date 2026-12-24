@@ -1,6 +1,6 @@
 """Frame-processing pipeline for AI Sentinel: read, track, evaluate zones, annotate.
 
-No Streamlit imports, so the same loop can later run in a background worker for live cameras.
+No Streamlit imports: process_video() serves the web app, process_frame() also the live service.
 """
 
 from __future__ import annotations
@@ -37,6 +37,38 @@ class FrameResult:
     infer_ms: float
 
 
+def process_frame(
+    frame: np.ndarray,
+    frame_idx: int,
+    timestamp_s: float,
+    model: "YOLO",
+    engine: EventEngine,
+    conf: float = DEFAULT_CONFIDENCE,
+    imgsz: int = DEFAULT_IMGSZ,
+    people_only: bool = False,
+    monitor: ActivityMonitor | None = None,
+    stations: StationMonitor | None = None,
+) -> FrameResult:
+    """Track, evaluate and annotate one picture. Call in time order for each camera or video."""
+    started = time.perf_counter()
+    detections = track_objects(model, frame, conf, imgsz, people_only)
+    infer_ms = (time.perf_counter() - started) * 1000.0
+
+    if monitor is not None:  # like the zone counts, labels show the previous frame's state
+        activities = monitor.current()
+        for det in detections:
+            if det["track_id"] in activities:
+                det["activity"] = activities[det["track_id"]][0]
+
+    annotated = draw_detections(engine.draw_zones(frame), detections)  # labels stay on top
+    new_events = engine.update(detections, timestamp_s, annotated)
+    if monitor is not None:
+        monitor.update(detections, timestamp_s, frame.shape[0])
+    if stations is not None:
+        new_events = new_events + stations.update(timestamp_s, annotated)
+    return FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
+
+
 def process_video(
     video_path: str | Path,
     model: "YOLO",
@@ -68,23 +100,8 @@ def process_video(
             if not ok or frame is None:
                 continue
 
-            started = time.perf_counter()
-            detections = track_objects(model, frame, conf, imgsz, people_only)
-            infer_ms = (time.perf_counter() - started) * 1000.0
-
-            if monitor is not None:  # like the zone counts, labels show the previous frame's state
-                activities = monitor.current()
-                for det in detections:
-                    if det["track_id"] in activities:
-                        det["activity"] = activities[det["track_id"]][0]
-
-            annotated = draw_detections(engine.draw_zones(frame), detections)  # labels stay on top
-            timestamp_s = frame_idx / fps
-            new_events = engine.update(detections, timestamp_s, annotated)
-            if monitor is not None:
-                monitor.update(detections, timestamp_s, frame.shape[0])
-            if stations is not None:
-                new_events = new_events + stations.update(timestamp_s, annotated)
-            yield FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
+            yield process_frame(
+                frame, frame_idx, frame_idx / fps, model, engine, conf, imgsz, people_only, monitor, stations
+            )
     finally:
         cap.release()

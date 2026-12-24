@@ -12,8 +12,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, time, timezone
 from pathlib import Path
+from time import time as unix_time
 
 from activity import ActivitySegment
+from cameras import Camera
 from event_engine import SecurityEvent, ZoneVisitRecord
 from workforce import Shift, StationStatus
 
@@ -21,6 +23,7 @@ RUN_RUNNING = "running"
 RUN_FINISHED = "finished"
 RUN_STOPPED = "stopped"
 RUN_ERROR = "error"
+LIVE_RUN_NAME = "Live"  # video_name of runs made by the background service
 
 # visits and events keep their own copy of the zone name and type, so history stays correct
 # after a zone is renamed or deleted. Times ending in _s are video seconds.
@@ -103,6 +106,21 @@ CREATE TABLE IF NOT EXISTS assignments (
     zone_name TEXT NOT NULL COLLATE NOCASE,
     PRIMARY KEY (shift_id, worker_id)
 );
+CREATE TABLE IF NOT EXISTS live_status (
+    camera_id INTEGER PRIMARY KEY REFERENCES cameras(id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    message TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    fps REAL NOT NULL,
+    people INTEGER NOT NULL,
+    stations TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS service (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pid INTEGER NOT NULL,
+    heartbeat REAL NOT NULL,
+    stop_requested INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS station_totals (
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     zone_name TEXT NOT NULL,
@@ -124,6 +142,7 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")  # pages can read while the service writes
             conn.executescript(_SCHEMA)
             # Columns that databases from earlier versions lack.
             for table, column, definition in (
@@ -132,6 +151,10 @@ class Database:
                 ("zones", "work_type", "TEXT NOT NULL DEFAULT 'machine'"),
                 ("zones", "crew_size", "INTEGER NOT NULL DEFAULT 1"),
                 ("runs", "recorded_at", "TEXT"),  # local clock time at the start of the video
+                ("cameras", "source", "TEXT NOT NULL DEFAULT ''"),  # '' = no live connection
+                ("cameras", "username", "TEXT NOT NULL DEFAULT ''"),
+                ("cameras", "password", "BLOB NOT NULL DEFAULT x''"),  # encrypted, see cameras.py
+                ("cameras", "enabled", "INTEGER NOT NULL DEFAULT 1"),
             ):
                 if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
@@ -155,6 +178,99 @@ class Database:
             raise ValueError("The camera needs a name.")
         conn.execute("INSERT OR IGNORE INTO cameras (name) VALUES (?)", (name,))
         return conn.execute("SELECT id FROM cameras WHERE name = ?", (name,)).fetchone()["id"]
+
+    # ---------- cameras ----------
+    def load_cameras(self) -> list[Camera]:
+        """Cameras with a live connection."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM cameras WHERE source <> '' ORDER BY name").fetchall()
+        return [
+            Camera(r["id"], r["name"], r["source"], r["username"], bytes(r["password"]), bool(r["enabled"]))
+            for r in rows
+        ]
+
+    def save_camera(self, camera: Camera) -> None:
+        """Add (camera_id 0) or update a camera. Adding uses an existing entry of the same name, so
+        zones that were drawn earlier are kept."""
+        name = camera.name.strip()
+        with self._connect() as conn:
+            camera_id = camera.camera_id or self._camera_id(conn, name)
+            conn.execute(
+                "UPDATE cameras SET name = ?, source = ?, username = ?, password = ?, enabled = ? WHERE id = ?",
+                (name, camera.source, camera.username, camera.password_encrypted, camera.enabled, camera_id),
+            )
+
+    def remove_connection(self, camera_id: int) -> None:
+        """Forget the address and password. Zones, crews and history stay."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE cameras SET source = '', username = '', password = x'' WHERE id = ?", (camera_id,)
+            )
+            conn.execute("DELETE FROM live_status WHERE camera_id = ?", (camera_id,))
+
+    # ---------- background service ----------
+    def service_started(self, pid: int) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO service VALUES (1, ?, ?, 0)", (pid, unix_time()))
+            conn.execute("DELETE FROM live_status")
+            conn.execute(  # left over from a crash or power cut
+                "UPDATE runs SET status = ? WHERE status = ? AND video_name = ?",
+                (RUN_STOPPED, RUN_RUNNING, LIVE_RUN_NAME),
+            )
+
+    def service_heartbeat(self) -> bool:
+        """Tell the pages that the service is alive. Returns True when it should stop."""
+        with self._connect() as conn:
+            conn.execute("UPDATE service SET heartbeat = ?", (unix_time(),))
+            return bool(conn.execute("SELECT stop_requested FROM service").fetchone()["stop_requested"])
+
+    def service_stopped(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM service")
+            conn.execute("DELETE FROM live_status")
+
+    def request_service_stop(self) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE service SET stop_requested = 1")
+
+    def service_age_s(self) -> float | None:
+        """Seconds since the service's last sign of life, or None when it is not running."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT heartbeat FROM service").fetchone()
+        return max(0.0, unix_time() - row["heartbeat"]) if row else None
+
+    def publish_status(
+        self, camera_id: int, state: str, message: str, fps: float, people: int, stations: list[StationStatus]
+    ) -> None:
+        rows = [
+            {
+                "name": s.zone.name,
+                "status": s.label,
+                "crew_size": s.zone.crew_size,
+                "present": s.present,
+                "active": s.active,
+                "idle": s.idle,
+                "unclear": s.unclear,
+            }
+            for s in stations
+        ]
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO live_status VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (camera_id, state, message, unix_time(), fps, people, json.dumps(rows)),
+            )
+
+    def clear_status(self, camera_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM live_status WHERE camera_id = ?", (camera_id,))
+
+    def load_status(self) -> dict[int, dict]:
+        """camera_id -> newest status from the service."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM live_status").fetchall()
+        return {
+            row["camera_id"]: {**dict(row), "stations": json.loads(row["stations"])} for row in rows
+        }
 
     # ---------- zones ----------
     def cameras_with_zones(self) -> list[str]:
