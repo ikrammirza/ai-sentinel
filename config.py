@@ -1,10 +1,10 @@
-"""AI Sentinel configuration (Phase 4): restricted zone and event settings.
+"""AI Sentinel configuration: default zones and event settings.
 
-Edit the values below to change the defaults. The sidebar in the app can override the
-zone name, polygon and loitering threshold for a run without editing this file.
+Edit the values below to change the defaults. Zones can also be added, drawn, renamed,
+recoloured and deleted in the app for the current session without editing this file.
 
-HOW TO ADJUST THE ZONE POLYGON
-------------------------------
+HOW TO DEFINE ZONE POLYGONS
+---------------------------
 Coordinates are NORMALIZED to the video frame, as (x, y) pairs:
 
     x = 0.0 is the left edge of the frame,  x = 1.0 is the right edge
@@ -17,8 +17,7 @@ points, and the edges must not cross each other. Examples:
     Centre doorway:             [(0.40, 0.30), (0.60, 0.30), (0.60, 0.90), (0.40, 0.90)]
     Triangle in the lower left: [(0.05, 0.50), (0.45, 0.95), (0.05, 0.95)]
 
-Use the "Restricted Zone Preview" in the app to check the polygon on your video's first
-frame, then adjust the numbers.
+To start the app with several zones, add more entries to DEFAULT_ZONES.
 """
 
 from __future__ import annotations
@@ -30,25 +29,39 @@ BASE_DIR = Path(__file__).resolve().parent
 # Where event snapshots are saved (one sub-folder per processing run).
 ALERT_DIR = BASE_DIR / "outputs" / "alerts"
 
-# ---------- Restricted zone ----------
-ZONE_NAME = "Restricted Zone A"
-ZONE_POLYGON_NORMALIZED: list[tuple[float, float]] = [
-    (0.55, 0.40),
-    (0.95, 0.40),
-    (0.95, 0.95),
-    (0.55, 0.95),
+# ---------- Zones ----------
+# Zones loaded when the app starts (and by "Reset all zones to defaults").
+# Each zone needs a UNIQUE name. Colours are assigned automatically from ZONE_PALETTE_HEX.
+DEFAULT_ZONES: list[dict] = [
+    {
+        "name": "Restricted Zone A",
+        "polygon": [(0.55, 0.40), (0.95, 0.40), (0.95, 0.95), (0.55, 0.95)],
+        "loiter_threshold_s": 10.0,
+    },
+]
+
+# Colours handed out to new zones in order (hex RGB). Change them in the app with the colour picker.
+ZONE_PALETTE_HEX: list[str] = [
+    "#FFC800",  # amber
+    "#00B4FF",  # blue
+    "#FF4D6A",  # red
+    "#3DDC97",  # green
+    "#B266FF",  # purple
+    "#FF8C1A",  # orange
+    "#00E5E5",  # cyan
+    "#FF66C4",  # pink
 ]
 
 # ---------- Event thresholds ----------
-# Continuous time inside the zone before ONE loitering event is raised (video seconds).
+# Default loitering threshold for newly added zones (video seconds of continuous presence).
 LOITERING_THRESHOLD_S = 10.0
 
-# A person must be seen inside (or outside) the zone for this many consecutive PROCESSED
+# A person must be seen inside (or outside) a zone for this many consecutive PROCESSED
 # frames before an entry (or exit) is confirmed. Filters out jitter at the zone edge.
 # Set to 1 to react to every single frame.
 TRANSITION_FRAMES = 3
 
-# A person inside the zone whose track ID has not been seen for this many video seconds
+# A person inside a zone whose track ID has not been seen for this many video seconds
 # is considered gone; the visit is closed with an EXIT event (exit not observed).
 LOST_TRACK_TIMEOUT_S = 2.0
 

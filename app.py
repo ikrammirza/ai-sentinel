@@ -1,11 +1,12 @@
-"""AI Sentinel: Phase 4.1 Streamlit interface.
+"""AI Sentinel: Phase 4.2 Streamlit interface.
 
-Video ingestion + YOLOv8n detection + ByteTrack tracking + restricted-zone event engine,
-with a click-to-draw zone editor on the first-frame preview.
+Video ingestion + YOLOv8n detection + ByteTrack tracking + multi-zone event engine,
+with a click-to-draw editor for any number of named, coloured zones.
 """
 
 from __future__ import annotations
 
+import html
 import time
 from pathlib import Path
 
@@ -36,14 +37,16 @@ from event_engine import (
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_LOITERING,
-    ZONE_COLOR_BGR,
     EventEngine,
     ZoneConfigError,
+    ZoneDef,
     draw_zone_overlay,
     format_timestamp,
+    hex_to_bgr,
     parse_polygon_text,
     polygon_to_pixels,
     polygon_to_text,
+    validate_polygon,
 )
 from tracker import reset_tracking, track_objects
 from video_processor import (
@@ -144,8 +147,8 @@ def new_stats() -> dict:
         "cumulative": {},
         "last_frame": None,
         "video_time_s": 0.0,
-        "occupants": [],  # [(track_id, seconds inside)]
-        "event_counts": {},
+        "zone_status": [],  # one dict per zone: occupants and event counts
+        "event_counts": {},  # totals over all zones
     }
 
 
@@ -173,29 +176,124 @@ if "det_state" not in st.session_state:
     st.session_state.det_video = None
 
 
-# ---------- Zone editor state ----------
-# zone_points (normalized (x, y) tuples) is the single source of truth for the polygon being
-# drawn. The sidebar text box mirrors it, and typing valid text in the box updates it.
+# ---------- Zone state ----------
+# st.session_state.zones is the single source of truth: a list of dicts
+#   {"id", "name", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s"}.
+# Widgets for the SELECTED zone are keyed by its id and write back into that zone's dict only,
+# so editing one zone never touches the others.
+def _new_zone_id() -> str:
+    st.session_state.zone_seq += 1
+    return f"z{st.session_state.zone_seq}"
+
+
+def _next_zone_name() -> str:
+    names = {z["name"].strip().lower() for z in st.session_state.zones}
+    number = len(st.session_state.zones) + 1
+    while f"zone {number}" in names:
+        number += 1
+    return f"Zone {number}"
+
+
+def _next_zone_color() -> str:
+    used = {z["color"].lower() for z in st.session_state.zones}
+    for color in config.ZONE_PALETTE_HEX:
+        if color.lower() not in used:
+            return color
+    return config.ZONE_PALETTE_HEX[len(st.session_state.zones) % len(config.ZONE_PALETTE_HEX)]
+
+
+def _make_zone(name=None, points=None, color=None, loiter_s=None) -> dict:
+    return {
+        "id": _new_zone_id(),
+        "name": name or _next_zone_name(),
+        "points": [tuple(p) for p in (points or [])],
+        "color": color or _next_zone_color(),
+        "loiter_s": float(loiter_s if loiter_s is not None else config.LOITERING_THRESHOLD_S),
+    }
+
+
+def _selected_zone() -> dict | None:
+    zone_id = st.session_state.get("selected_zone_id")
+    return next((z for z in st.session_state.zones if z["id"] == zone_id), None)
+
+
+def zones_load_defaults() -> None:
+    zones = []
+    for index, spec in enumerate(config.DEFAULT_ZONES):
+        zones.append(
+            _make_zone(
+                name=spec["name"],
+                points=spec["polygon"],
+                color=config.ZONE_PALETTE_HEX[index % len(config.ZONE_PALETTE_HEX)],
+                loiter_s=spec.get("loiter_threshold_s"),
+            )
+        )
+    st.session_state.zones = zones
+    st.session_state.selected_zone_id = zones[0]["id"] if zones else None
+    st.session_state.zone_text_dirty = {z["id"] for z in zones}
+
+
+def zone_add() -> None:
+    zone = _make_zone()
+    st.session_state.zones.append(zone)
+    st.session_state.selected_zone_id = zone["id"]
+    st.session_state.zone_text_dirty.add(zone["id"])
+
+
+def zone_delete() -> None:
+    zones = st.session_state.zones
+    zone_id = st.session_state.get("selected_zone_id")
+    index = next((i for i, z in enumerate(zones) if z["id"] == zone_id), None)
+    if index is None:
+        return
+    del zones[index]
+    st.session_state.selected_zone_id = zones[min(index, len(zones) - 1)]["id"] if zones else None
+
+
 def zone_undo() -> None:
-    points = st.session_state.zone_points
-    st.session_state.zone_points = points[:-1]
-    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+    zone = _selected_zone()
+    if zone and zone["points"]:
+        zone["points"] = zone["points"][:-1]
+        st.session_state.zone_text_dirty.add(zone["id"])
 
 
 def zone_clear() -> None:
-    st.session_state.zone_points = []
-    st.session_state.zone_polygon_text = ""
+    zone = _selected_zone()
+    if zone:
+        zone["points"] = []
+        st.session_state.zone_text_dirty.add(zone["id"])
 
 
-def zone_use_default() -> None:
-    st.session_state.zone_points = [tuple(p) for p in config.ZONE_POLYGON_NORMALIZED]
-    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
-
-
-if "zone_points" not in st.session_state:
-    st.session_state.zone_points = [tuple(p) for p in config.ZONE_POLYGON_NORMALIZED]
-    st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+if "zones" not in st.session_state:
+    st.session_state.zone_seq = 0
     st.session_state.zone_last_click = None
+    zones_load_defaults()
+
+
+def zone_polygon_problem(zone: dict) -> str | None:
+    try:
+        validate_polygon(zone["points"])
+        return None
+    except ZoneConfigError as exc:
+        return str(exc)
+
+
+def check_zones(zones: list[dict]) -> list[str]:
+    """Return readable problems that must be fixed before analysis can start."""
+    problems: list[str] = []
+    seen_names: set[str] = set()
+    for zone in zones:
+        name = zone["name"].strip()
+        label = name or "(unnamed zone)"
+        if not name:
+            problems.append("A zone has no name.")
+        elif name.lower() in seen_names:
+            problems.append(f"The zone name '{name}' is used more than once.")
+        seen_names.add(name.lower())
+        polygon_problem = zone_polygon_problem(zone)
+        if polygon_problem:
+            problems.append(f"{label}: {polygon_problem}")
+    return problems
 
 
 @st.cache_resource(show_spinner="Loading YOLOv8n (the first run downloads the weights)...")
@@ -215,26 +313,34 @@ def to_display_rgb(frame_bgr):
     return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
 
-def draw_zone_editor(frame_bgr, points_norm, zone_name: str):
-    """Draw the zone being edited: filled polygon (3+ points) or an open line, plus numbered corners."""
-    if not points_norm:
-        return frame_bgr
+def draw_zone_editor(frame_bgr, zones: list[dict], selected_id: str | None):
+    """Draw ALL zones in their colours; the selected zone is emphasised and shows numbered corners."""
     height, width = frame_bgr.shape[:2]
-    pixels = polygon_to_pixels(points_norm, width, height)
+    ordered = [z for z in zones if z["id"] != selected_id] + [z for z in zones if z["id"] == selected_id]
+    for zone in ordered:
+        if not zone["points"]:
+            continue
+        color = hex_to_bgr(zone["color"])
+        is_selected = zone["id"] == selected_id
+        pixels = polygon_to_pixels(zone["points"], width, height)
 
-    if len(pixels) >= 3:
-        draw_zone_overlay(frame_bgr, pixels, zone_name)
-    elif len(pixels) == 2:
-        cv2.polylines(frame_bgr, [pixels.reshape(-1, 1, 2)], False, ZONE_COLOR_BGR, 2, cv2.LINE_AA)
+        if len(pixels) >= 3:
+            draw_zone_overlay(
+                frame_bgr, pixels, zone["name"].strip() or "Unnamed zone",
+                color_bgr=color, inside_count=None, emphasis=is_selected,
+            )
+        elif len(pixels) == 2:
+            cv2.polylines(frame_bgr, [pixels.reshape(-1, 1, 2)], False, color, 2, cv2.LINE_AA)
 
-    for number, (x, y) in enumerate(pixels, start=1):
-        center = (int(x), int(y))
-        cv2.circle(frame_bgr, center, 6, (255, 255, 255), cv2.FILLED, cv2.LINE_AA)
-        cv2.circle(frame_bgr, center, 6, ZONE_COLOR_BGR, 2, cv2.LINE_AA)
-        cv2.putText(
-            frame_bgr, str(number), (center[0] + 9, center[1] - 9),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
-        )
+        if is_selected:
+            for number, (x, y) in enumerate(pixels, start=1):
+                center = (int(x), int(y))
+                cv2.circle(frame_bgr, center, 6, (255, 255, 255), cv2.FILLED, cv2.LINE_AA)
+                cv2.circle(frame_bgr, center, 6, color, 2, cv2.LINE_AA)
+                cv2.putText(
+                    frame_bgr, str(number), (center[0] + 9, center[1] - 9),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
+                )
     return frame_bgr
 
 
@@ -266,9 +372,23 @@ def record_frame(stats, detections, infer_ms, frame_idx, total_frames, elapsed_s
     stats["last_frame"] = display_rgb
 
 
+def format_zone_lines(zone_status: list[dict]) -> str:
+    """HTML lines (one per zone) with the zone colour, occupants and event counts."""
+    lines = []
+    for zone in zone_status:
+        inside = ", ".join(f"#{pid} ({secs:.1f} s)" for pid, secs in zone["occupants"]) or "nobody"
+        lines.append(
+            f'<span style="color:{zone["color_hex"]}; font-size:1.2em">●</span> '
+            f'<b>{html.escape(zone["name"])}</b>: inside {inside} · entries {zone["entries"]} · '
+            f'exits {zone["exits"]} · loitering {zone["loitering"]} (limit {zone["threshold_s"]:g} s)'
+        )
+    return "<br>".join(lines)
+
+
 def render_live_stats(ui: dict, stats: dict) -> None:
-    occupants = stats.get("occupants", [])
+    zone_status = stats.get("zone_status", [])
     event_counts = stats.get("event_counts", {})
+    people_in_zones = len({pid for zone in zone_status for pid, _ in zone["occupants"]})
 
     ui["tracked"].metric("Tracked people", stats["tracked_now"])
     ui["total"].metric("Total detections", stats["total_now"])
@@ -277,14 +397,13 @@ def render_live_stats(ui: dict, stats: dict) -> None:
     ui["fps"].metric("Processing FPS", f"{stats['fps']:.1f}")
     ui["frames"].metric("Processed frames", f"{stats['processed']:,}")
 
-    ui["inzone"].metric("In restricted zone", len(occupants))
-    ui["entries"].metric("Zone entries", event_counts.get(EVENT_ENTRY, 0))
-    ui["loiter"].metric("Loitering alerts", event_counts.get(EVENT_LOITERING, 0))
+    ui["inzone"].metric("People in zones", people_in_zones)
+    ui["entries"].metric("Zone entries (all zones)", event_counts.get(EVENT_ENTRY, 0))
+    ui["loiter"].metric("Loitering alerts (all zones)", event_counts.get(EVENT_LOITERING, 0))
     ui["vtime"].metric("Video time", format_timestamp(stats.get("video_time_s", 0.0)))
 
     avg_ms = stats["infer_total_ms"] / stats["processed"] if stats["processed"] else 0.0
     active = ", ".join(f"#{pid}" for pid in stats["active_ids"]) or "none"
-    inside = ", ".join(f"#{pid} ({secs:.1f} s)" for pid, secs in occupants) or "nobody"
     if stats["by_category_now"]:
         categories = " · ".join(
             f"{label} ×{count}" for label, count in sorted(stats["by_category_now"].items())
@@ -293,11 +412,17 @@ def render_live_stats(ui: dict, stats: dict) -> None:
         categories = "none"
     ui["summary"].markdown(
         f"**Active person IDs:** {active}  \n"
-        f"**Inside restricted zone:** {inside}  \n"
         f"**Categories in frame:** {categories}  \n"
         f"**Average inference + tracking:** {avg_ms:.0f} ms · "
         f"**Peak tracked people in a frame:** {stats['peak_tracked']}"
     )
+
+    if zone_status:
+        ui["zones"].markdown(
+            "**Zone occupancy**<br>" + format_zone_lines(zone_status), unsafe_allow_html=True
+        )
+    else:
+        ui["zones"].caption("Per-zone occupancy appears here during analysis.")
 
     if stats["detections_now"]:
         ordered = sorted(
@@ -324,7 +449,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
         if engine is None or not engine.events:
             st.caption(
                 "No security events yet. Events appear here when a tracked person enters "
-                "the restricted zone."
+                "a zone."
             )
             if engine is not None and engine.last_error:
                 st.warning(engine.last_error)
@@ -337,6 +462,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
                 icon = EVENT_ICONS.get(event.event_type, "•")
                 st.markdown(
                     f"**{icon} {event.event_type}**  \n"
+                    f"Zone **{event.zone_name}**  \n"
                     f"Track ID **{event.track_id}** · video time **{event.timestamp_label}**"
                 )
                 if event.snapshot_path and Path(event.snapshot_path).is_file():
@@ -422,6 +548,7 @@ except VideoProcessingError as exc:
     st.stop()
 
 # A different video was loaded: discard any previous run (including event-engine state).
+# The configured zones are kept (they are normalized, so they apply to any resolution).
 if st.session_state.det_video != str(video_path):
     reset_detection()
     st.session_state.det_video = str(video_path)
@@ -511,55 +638,126 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("Restricted Zone")
-    zone_name = st.text_input(
-        "Zone name",
-        value=config.ZONE_NAME,
-        disabled=is_running,
-        help="Use plain English letters and digits: OpenCV cannot draw other scripts on the video.",
-    )
-    loiter_threshold_s = st.number_input(
-        "Loitering threshold (seconds)",
-        min_value=1.0,
-        max_value=3600.0,
-        value=float(config.LOITERING_THRESHOLD_S),
-        step=1.0,
-        disabled=is_running,
-        help="Continuous video time inside the zone before one LOITERING alert is raised.",
+    st.header("Restricted Zones")
+    zones = st.session_state.zones
+    zone_ids = [z["id"] for z in zones]
+    zone_labels = {z["id"]: (z["name"].strip() or "Unnamed zone") for z in zones}
+
+    if zone_ids:
+        if st.session_state.get("selected_zone_id") not in zone_ids:
+            st.session_state.selected_zone_id = zone_ids[0]
+        st.selectbox(
+            "Zone to edit",
+            options=zone_ids,
+            format_func=lambda zone_id: zone_labels.get(zone_id, zone_id),
+            key="selected_zone_id",
+            disabled=is_running,
+        )
+    else:
+        st.session_state.selected_zone_id = None
+
+    add_col, delete_col = st.columns(2)
+    add_col.button("➕ Add zone", on_click=zone_add, disabled=is_running, use_container_width=True)
+    delete_col.button(
+        "🗑 Delete zone",
+        on_click=zone_delete,
+        disabled=is_running or not zone_ids,
+        use_container_width=True,
     )
 
-    # Keep the text box in sync with the clicked corners. This must happen BEFORE the
-    # text_area below is created (Streamlit forbids changing a widget's value afterwards).
-    if st.session_state.pop("zone_text_dirty", False) or "zone_polygon_text" not in st.session_state:
-        st.session_state.zone_polygon_text = polygon_to_text(st.session_state.zone_points)
+    selected_zone = _selected_zone()
+    if selected_zone is None:
+        st.info("No zones yet. Click 'Add zone', then click corners on the video frame to draw it.")
+    else:
+        zone_id = selected_zone["id"]
 
-    polygon_text = st.text_area(
-        "Zone polygon (normalized x, y per line)",
-        key="zone_polygon_text",
-        height=150,
-        disabled=is_running,
-        help="Click corners on the 'Restricted Zone Preview' image, or type them here: one corner "
-        "per line as 'x, y' with values from 0 to 1. x: 0 = left edge, 1 = right edge. "
-        "y: 0 = TOP edge, 1 = BOTTOM edge. At least 3 points, in order around the shape, "
-        "edges must not cross. Press Ctrl+Enter (or click outside the box) to apply.",
-    )
-    try:
-        zone_polygon = parse_polygon_text(polygon_text)
-        zone_valid = True
-        st.session_state.zone_points = list(zone_polygon)  # typed edits update the click editor
-    except ZoneConfigError as exc:
-        zone_polygon = None
-        zone_valid = False
-        st.error(f"Zone polygon: {exc}")
+        name_input = st.text_input(
+            "Zone name",
+            value=selected_zone["name"],
+            key=f"zone_name_{zone_id}",
+            disabled=is_running,
+            help="Must be unique. Use plain English letters and digits: OpenCV cannot draw "
+            "other scripts on the video.",
+        )
+        if name_input != selected_zone["name"]:
+            selected_zone["name"] = name_input
+            st.rerun()  # refresh the zone selector labels
+
+        selected_zone["color"] = st.color_picker(
+            "Zone colour",
+            value=selected_zone["color"],
+            key=f"zone_color_{zone_id}",
+            disabled=is_running,
+        )
+        selected_zone["loiter_s"] = float(
+            st.number_input(
+                "Loitering threshold (seconds)",
+                min_value=1.0,
+                max_value=3600.0,
+                value=float(selected_zone["loiter_s"]),
+                step=1.0,
+                key=f"zone_loiter_{zone_id}",
+                disabled=is_running,
+                help="Continuous video time inside THIS zone before one LOITERING alert is raised.",
+            )
+        )
+
+        # Keep the polygon text box in sync with the clicked corners. This must happen BEFORE the
+        # text_area below is created (Streamlit forbids changing a widget's value afterwards).
+        text_key = f"zone_text_{zone_id}"
+        if (
+            zone_id in st.session_state.zone_text_dirty
+            or text_key not in st.session_state
+            or st.session_state.get("zone_text_owner") != zone_id
+        ):
+            st.session_state[text_key] = polygon_to_text(selected_zone["points"])
+            st.session_state.zone_text_owner = zone_id
+            st.session_state.zone_text_dirty.discard(zone_id)
+
+        with st.expander("Polygon coordinates (advanced)"):
+            polygon_text = st.text_area(
+                "Corners (normalized x, y per line)",
+                key=text_key,
+                height=150,
+                disabled=is_running,
+                help="Click corners on the 'Zone Editor' image, or type them here: one corner per line "
+                "as 'x, y' with values from 0 to 1. x: 0 = left edge, 1 = right edge. "
+                "y: 0 = TOP edge, 1 = BOTTOM edge. At least 3 points, in order around the shape, "
+                "edges must not cross. Press Ctrl+Enter (or click outside the box) to apply.",
+            )
+        try:
+            selected_zone["points"] = list(parse_polygon_text(polygon_text))  # typed edits apply here
+        except ZoneConfigError as exc:
+            st.warning(f"Selected zone: {exc}")
+
+    if zones:
+        st.caption("All zones")
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Zone": [zone_labels[z["id"]] for z in zones],
+                    "Colour": [z["color"] for z in zones],
+                    "Corners": [len(z["points"]) for z in zones],
+                    "Loiter (s)": [f"{z['loiter_s']:g}" for z in zones],
+                    "Status": ["OK" if zone_polygon_problem(z) is None else "Incomplete" for z in zones],
+                }
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
 
     st.caption(
         "Settings are locked while processing. Press Stop to change them.\n\n"
         f"Model: {MODEL_NAME} (COCO, CPU) · Tracker: ByteTrack"
     )
 
-# ---------- Restricted zone editor / preview ----------
+# ---------- Zone editor / preview ----------
+zone_problems = check_zones(st.session_state.zones)
+zones_ok = not zone_problems
+selected_zone = _selected_zone()
+
 st.divider()
-st.subheader("Restricted Zone Preview")
+st.subheader("Zone Editor")
 zone_left, zone_right = st.columns([2, 1])
 
 frame_h, frame_w = first_frame.shape[:2]
@@ -568,21 +766,28 @@ canvas_h = max(1, round(frame_h * canvas_w / frame_w))
 canvas_bgr = cv2.cvtColor(
     cv2.resize(first_frame, (canvas_w, canvas_h), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR
 )
-draw_zone_editor(canvas_bgr, st.session_state.zone_points, zone_name.strip() or "Restricted Zone")
+draw_zone_editor(
+    canvas_bgr, st.session_state.zones, selected_zone["id"] if selected_zone else None
+)
 canvas_image = Image.fromarray(cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB))
-points_count = len(st.session_state.zone_points)
+points_count = len(selected_zone["points"]) if selected_zone else 0
 
 with zone_left:
-    if HAS_CLICK_CANVAS and not is_running:
+    can_click = HAS_CLICK_CANVAS and not is_running
+    if can_click:
         click = streamlit_image_coordinates(canvas_image, width=canvas_w, key="zone_canvas")
-        st.caption(
-            f"{points_count} corner(s) placed. Click the image to add corner {points_count + 1}. "
-            "Place corners in order around the shape (at least 3)."
-        )
+        if selected_zone is None:
+            st.caption("Add a zone in the sidebar, then click here to place its corners.")
+        else:
+            st.caption(
+                f"Editing **{selected_zone['name'].strip() or 'Unnamed zone'}**: {points_count} corner(s) placed. "
+                f"Click the image to add corner {points_count + 1}. Place corners in order around the "
+                "shape (at least 3). All zones are shown; the selected one has numbered corners."
+            )
 
         # The component keeps returning its last click on later reruns, so each click is
         # identified by its time stamp and position and is only added once.
-        if click is not None:
+        if click is not None and selected_zone is not None:
             click_id = (click.get("unix_time"), click.get("x"), click.get("y"))
             if click_id != st.session_state.zone_last_click:
                 st.session_state.zone_last_click = click_id
@@ -590,32 +795,41 @@ with zone_left:
                 shown_h = click.get("height") or canvas_h
                 norm_x = min(max(click["x"] / max(shown_w - 1, 1), 0.0), 1.0)
                 norm_y = min(max(click["y"] / max(shown_h - 1, 1), 0.0), 1.0)
-                st.session_state.zone_points = [
-                    *st.session_state.zone_points,
-                    (round(norm_x, 3), round(norm_y, 3)),
-                ]
-                st.session_state.zone_text_dirty = True
+                selected_zone["points"] = [*selected_zone["points"], (round(norm_x, 3), round(norm_y, 3))]
+                st.session_state.zone_text_dirty.add(selected_zone["id"])
                 st.rerun()  # redraw the polygon and refresh the sidebar text box
     else:
         st.image(canvas_image, use_container_width=True)
         if not HAS_CLICK_CANVAS:
             st.info(
                 "Click-to-draw needs the 'streamlit-image-coordinates' package "
-                "(pip install streamlit-image-coordinates). You can still edit the polygon "
-                "as text in the sidebar."
+                "(pip install streamlit-image-coordinates). You can still edit each zone's "
+                "polygon as text in the sidebar."
             )
         else:
             st.caption("The zone editor is locked while processing. Press Stop to edit it.")
 
-    if not zone_valid:
-        st.warning("The zone is not valid yet. Add at least 3 corners (details are in the sidebar).")
+    if zone_problems:
+        st.warning(
+            "Fix these zone issues before starting:\n" + "\n".join(f"- {p}" for p in zone_problems)
+        )
+    elif not st.session_state.zones:
+        st.info("No zones configured: tracking will run without zone events.")
+    colors = [z["color"].lower() for z in st.session_state.zones]
+    if len(set(colors)) < len(colors):
+        st.caption("Two zones share the same colour. Pick different colours so they are easy to tell apart.")
 
 with zone_right:
-    st.markdown("**Draw the restricted zone**")
+    st.markdown("**Zone editor**")
+    if selected_zone is not None:
+        st.markdown(
+            f'Editing: <span style="color:{selected_zone["color"]}; font-size:1.2em">●</span> '
+            f'<b>{html.escape(selected_zone["name"].strip() or "Unnamed zone")}</b>',
+            unsafe_allow_html=True,
+        )
     st.caption(
-        "Click corners on the image, in order around the shape. Use the buttons to fix mistakes, "
-        "or fine-tune the numbers in the sidebar. A person is 'inside' when the bottom-center of "
-        "their box is inside the polygon."
+        "Pick the zone to edit in the sidebar, then click its corners on the image. A person is "
+        "'inside' a zone when the bottom-center of their box is inside that zone's polygon."
     )
     st.button(
         "↩ Undo last point",
@@ -624,25 +838,28 @@ with zone_right:
         use_container_width=True,
     )
     st.button(
-        "✖ Clear all points",
+        "✖ Clear points of this zone",
         on_click=zone_clear,
         disabled=is_running or points_count == 0,
         use_container_width=True,
     )
     st.button(
-        "⟲ Reset to default zone",
-        on_click=zone_use_default,
+        "⟲ Reset all zones to defaults",
+        on_click=zones_load_defaults,
         disabled=is_running,
         use_container_width=True,
     )
-    st.markdown(
-        "**Events raised for people inside this zone**\n"
-        "- `RESTRICTED_AREA_ENTRY`: once per visit\n"
-        "- `RESTRICTED_AREA_EXIT`: when the visit ends\n"
-        "- `LOITERING`: once per visit, after the threshold"
-    )
-    if zone_valid:
-        zone_px = polygon_to_pixels(zone_polygon, frame_w, frame_h)
+    if st.session_state.zones:
+        st.markdown(
+            "<br>".join(
+                f'<span style="color:{z["color"]}; font-size:1.2em">●</span> '
+                f'{html.escape(z["name"].strip() or "Unnamed zone")}'
+                for z in st.session_state.zones
+            ),
+            unsafe_allow_html=True,
+        )
+    if selected_zone is not None and zone_polygon_problem(selected_zone) is None:
+        zone_px = polygon_to_pixels(selected_zone["points"], frame_w, frame_h)
         st.dataframe(
             pd.DataFrame(
                 {
@@ -663,7 +880,7 @@ b_start, b_stop, b_reset, _ = st.columns([1, 1, 1, 3])
 b_start.button(
     "▶ Start tracking",
     on_click=start_detection,
-    disabled=is_running or not zone_valid,
+    disabled=is_running or not zones_ok,
     type="primary",
     use_container_width=True,
 )
@@ -697,6 +914,7 @@ ui = {
     "loiter": event_cols[2].empty(),
     "vtime": event_cols[3].empty(),
     "summary": st.empty(),
+    "zones": st.empty(),
     "alerts": st.empty(),
     "table": st.empty(),
 }
@@ -716,18 +934,33 @@ if det_state != "running":
     if stats and stats["processed"] > 0 and det_state in ("finished", "stopped", "error"):
         with st.expander("Run summary", expanded=True):
             if engine is not None:
-                st.markdown("**Restricted zone**")
-                counts = engine.counts()
-                st.write(
-                    f"Zone '{engine.zone_name}': {counts[EVENT_ENTRY]} entries, "
-                    f"{counts[EVENT_EXIT]} exits, {counts[EVENT_LOITERING]} loitering alerts."
-                )
-                still_inside = engine.occupants(stats.get("video_time_s", 0.0))
-                if still_inside:
-                    st.write(
-                        "Still inside when processing ended (no exit was observed): "
-                        + ", ".join(f"#{pid}" for pid, _ in still_inside)
+                st.markdown("**Zones**")
+                zone_summary = engine.zone_status(stats.get("video_time_s", 0.0))
+                if zone_summary:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Zone": zone["name"],
+                                    "Entries": zone["entries"],
+                                    "Exits": zone["exits"],
+                                    "Loitering alerts": zone["loitering"],
+                                    "Loiter limit (s)": f"{zone['threshold_s']:g}",
+                                    "Still inside at end": ", ".join(f"#{pid}" for pid, _ in zone["occupants"])
+                                    or "—",
+                                }
+                                for zone in zone_summary
+                            ]
+                        ),
+                        hide_index=True,
+                        use_container_width=True,
                     )
+                    st.caption(
+                        "'Still inside at end' lists people whose exit was not observed before the "
+                        "video or processing ended."
+                    )
+                else:
+                    st.write("No zones were configured for this run.")
 
             st.markdown("**Person track log**")
             if stats["id_log"]:
@@ -771,18 +1004,26 @@ else:
         st.session_state.det_error = f"Could not load the YOLO model: {exc}"
         st.rerun()
 
-    if not zone_valid:  # cannot normally happen: Start is disabled for an invalid zone
+    if not zones_ok:  # cannot normally happen: Start is disabled while zones have problems
         st.session_state.det_state = "error"
-        st.session_state.det_error = "The restricted zone polygon is invalid."
+        st.session_state.det_error = "The zone configuration is invalid: " + "; ".join(zone_problems)
         st.rerun()
 
     reset_tracking(model)  # every run starts with a clean tracker (IDs restart at 1)
 
     try:
+        zone_defs = [
+            ZoneDef(
+                zone_id=z["id"],
+                name=z["name"].strip(),
+                polygon_norm=list(z["points"]),
+                color_hex=z["color"],
+                loiter_threshold_s=float(z["loiter_s"]),
+            )
+            for z in st.session_state.zones
+        ]
         engine = EventEngine(
-            zone_name=zone_name,
-            polygon_norm=zone_polygon,
-            loiter_threshold_s=loiter_threshold_s,
+            zone_defs,
             transition_frames=config.TRANSITION_FRAMES,
             lost_timeout_s=config.LOST_TRACK_TIMEOUT_S,
             snapshot_dir=config.ALERT_DIR,
@@ -818,7 +1059,7 @@ else:
                     infer_ms = (time.perf_counter() - t0) * 1000.0
 
                     annotated = draw_detections(frame, detections)
-                    engine.draw_zone(annotated)
+                    engine.draw_zones(annotated)
 
                     # Event timing uses VIDEO time (frame index / fps), not processing time.
                     timestamp_s = frame_idx / video_fps
@@ -835,7 +1076,7 @@ else:
                         display_rgb,
                     )
                     stats["video_time_s"] = timestamp_s
-                    stats["occupants"] = engine.occupants(timestamp_s)
+                    stats["zone_status"] = engine.zone_status(timestamp_s)
                     stats["event_counts"] = engine.counts()
 
                     frame_ph.image(display_rgb, channels="RGB", output_format="JPEG", use_container_width=True)
