@@ -17,18 +17,22 @@ It uses **pretrained models only** (no training), runs **fully offline after the
 | **Tracking** | ByteTrack (built into Ultralytics) gives each person a unique ID that is kept across consecutive frames while they remain trackable. |
 | **Zones** | Draw any number of polygons by clicking corners on the first frame, or type normalized coordinates. Each zone has a type: workstation, walkway, restricted or hazard. Zones can be saved per camera. |
 | **Zone analytics** | For every zone: people inside now, peak, visits, total, average and longest time. Also counts movements between zones and offers a visit log as CSV. |
+| **Activity analysis** | Estimates standing, walking, sitting or unknown for each tracked person from body keypoints (YOLOv8n-pose), plus time without movement. Shows a timeline, time per person and per zone, and a CSV log. |
+| **Workstation rules** | Per workstation: alert when a worker does not move for a set time, or when nobody is there for a set time. |
 | **Event engine** | Raises `RESTRICTED_AREA_ENTRY`, `RESTRICTED_AREA_EXIT` and `LOITERING` events, each with track ID, zone name, **video** timestamp, description and a snapshot. |
 | **Dashboard** | Live annotated video, progress, tracked-people count, people inside the zone, inference time, processing FPS, alert cards, event history table and CSV download. |
 
 ### Events
 
-Only **restricted** and **hazard** zones raise events. Workstations and walkways are measured without alerts.
+**Restricted** and **hazard** zones raise entry, exit and loitering events. **Workstations** raise only the two rule events below. Walkways are measured without alerts.
 
 | Event | When it is raised |
 |---|---|
 | `RESTRICTED_AREA_ENTRY` | A tracked person's bottom-center point moves from outside to inside the zone. Raised once per visit. |
 | `RESTRICTED_AREA_EXIT` | The person leaves the zone, or their track is lost while inside (the description then says the exit was not observed). |
 | `LOITERING` | A person stays continuously inside the zone longer than the threshold (default 10 s of **video time**). Raised once per visit; the timer resets when they leave. |
+| `INACTIVITY` | A person in a workstation has not moved for longer than its limit (default 60 s). Raised once until they move again. Needs *Analyse activity* and at least one visible arm. |
+| `WORKSTATION_UNATTENDED` | A workstation has been empty for longer than its limit (default 300 s). Raised once until somebody returns. |
 
 A person is "inside" when the **bottom-center of their bounding box** (an estimate of where their feet touch the ground) is inside the polygon.
 
@@ -62,6 +66,7 @@ ai-sentinel/
 ├── app.py                  # Streamlit dashboard (UI and processing loop)
 ├── config.py               # Default zones, zone types, thresholds, snapshot settings
 ├── pipeline.py             # Frame loop: read, track, evaluate zones, annotate
+├── activity.py             # Standing/walking/sitting, inactivity, activity summaries
 ├── zone_analytics.py       # Occupancy, time per zone, movement between zones
 ├── database.py             # SQLite storage: camera zones, runs, visits, events
 ├── detector.py             # YOLOv8n loading, detection, box drawing
@@ -196,6 +201,7 @@ streamlit run app.py --server.maxUploadSize 500
    | Confidence threshold | Boxes below this are hidden and not counted (default 0.35). |
    | Process every Nth frame | 1 analyses every frame (best for tracking). Higher is faster but IDs are less stable. |
    | Inference size | Smaller is faster on CPU but may miss small or distant objects. |
+   | Analyse activity | On by default. Uses the pose model, which detects people only (no vehicles or bags). |
    | Track people only | Detects and tracks only people (faster, cleaner IDs). |
    | Camera name | Zones are saved and loaded per camera, and runs are stored under this name. |
    | Zone type | Restricted and hazard zones raise alerts; workstations and walkways are only measured. |
@@ -324,7 +330,8 @@ This feeds simulated tracked people through the event engine and checks: one ent
 - **Timestamps** are `frame index ÷ FPS`. They are accurate for constant-frame-rate CCTV footage but can drift on variable-frame-rate videos.
 - **Zone editor:** corners are added by clicking, and you cannot drag existing corners. Use Undo or edit the numbers.
 - **One browser session at a time:** the model and tracker are shared across sessions.
-- **Scope:** AI Sentinel does **not** perform fall detection, activity or behaviour recognition, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
+- **Activity:** posture comes from geometric rules, not a trained classifier. It is less reliable when legs are hidden, when the camera looks steeply down, or when it moves. Walking straight towards or away from the camera can be read as standing. The settings are in `config.py`.
+- **Scope:** AI Sentinel does **not** perform fall detection, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
 
 ---
 

@@ -29,6 +29,10 @@ EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
 EVENT_EXIT = "RESTRICTED_AREA_EXIT"
 EVENT_LOITERING = "LOITERING"
 EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT, EVENT_LOITERING)
+# Workstation rules. They appear in counts() only once they have occurred.
+EVENT_INACTIVITY = "INACTIVITY"
+EVENT_UNATTENDED = "WORKSTATION_UNATTENDED"
+NO_PERSON = 0  # track_id of events that are not about a person (ByteTrack IDs start at 1)
 
 # Why a visit ended.
 END_LEFT = "left"  # the person was seen leaving
@@ -245,6 +249,8 @@ class ZoneDef:
     color_hex: str = "#FFC800"
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
     zone_type: str = "restricted"
+    inactive_limit_s: float = 0.0  # 0 = rule off; checked by activity.ActivityMonitor
+    unattended_limit_s: float = 0.0  # 0 = rule off
 
     @property
     def raises_alerts(self) -> bool:
@@ -270,12 +276,16 @@ class SecurityEvent:
     def timestamp_label(self) -> str:
         return format_timestamp(self.timestamp_s)
 
+    @property
+    def track_label(self) -> str:
+        return "—" if self.track_id == NO_PERSON else str(self.track_id)
+
     def as_row(self) -> dict:
         return {
             "Event ID": self.event_id,
             "Video time": self.timestamp_label,
             "Event": self.event_type,
-            "Track ID": self.track_id,
+            "Track ID": self.track_label,
             "Zone": self.zone_name,
             "Description": self.description,
             "Snapshot": Path(self.snapshot_path).name if self.snapshot_path else "—",
@@ -360,6 +370,8 @@ class EventEngine:
                 raise ZoneConfigError(
                     f"Zone '{name}': the loitering threshold must be greater than 0 seconds."
                 )
+            if min(zone.inactive_limit_s, zone.unattended_limit_s) < 0:
+                raise ZoneConfigError(f"Zone '{name}': rule limits cannot be negative.")
             if zone.zone_type not in config.ZONE_TYPES:
                 raise ZoneConfigError(f"Zone '{name}': unknown zone type '{zone.zone_type}'.")
             hex_to_bgr(zone.color_hex)  # validates the colour
@@ -377,6 +389,8 @@ class EventEngine:
                     zone.color_hex,
                     float(zone.loiter_threshold_s),
                     zone.zone_type,
+                    float(zone.inactive_limit_s),
+                    float(zone.unattended_limit_s),
                 )
             )
 
@@ -394,6 +408,8 @@ class EventEngine:
         self._counts: dict[str, dict[str, int]] = {
             zone.zone_id: {event_type: 0 for event_type in EVENT_TYPES} for zone in self.zones
         }
+        self._empty_since: dict[str, float | None] = {}  # None = somebody is inside
+        self._unattended_alerted: set[str] = set()
         self._event_counter = 0
         self._geometry_size: tuple[int, int] | None = None
         self._geom: dict[str, tuple[list[tuple[float, float]], np.ndarray]] = {}
@@ -418,7 +434,7 @@ class EventEngine:
         total = {event_type: 0 for event_type in EVENT_TYPES}
         for per_zone in self._counts.values():
             for event_type, value in per_zone.items():
-                total[event_type] += value
+                total[event_type] = total.get(event_type, 0) + value
         return total
 
     def occupants_by_zone(self, timestamp_s: float) -> dict[str, list[tuple[int, float]]]:
@@ -550,9 +566,56 @@ class EventEngine:
                     )
             del self._tracks[track_id]
 
+        new_events.extend(self._check_unattended(t, frame_bgr))
         return new_events
 
+    def raise_event(
+        self,
+        event_type: str,
+        track_id: int,
+        zone: ZoneDef,
+        timestamp_s: float,
+        description: str,
+        frame_bgr: np.ndarray | None,
+    ) -> SecurityEvent:
+        """Record an event found by another module (snapshot, counts and history included)."""
+        return self._make_event(event_type, track_id, zone, timestamp_s, description, frame_bgr)
+
     # ---------- internals ----------
+    def _check_unattended(self, t: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
+        """One alert each time a zone stays empty longer than its unattended limit."""
+        events: list[SecurityEvent] = []
+        for zone in self.zones:
+            if zone.unattended_limit_s <= 0:
+                continue
+            occupied = any(
+                zone.zone_id in track.zones and track.zones[zone.zone_id].inside
+                for track in self._tracks.values()
+            )
+            if occupied:
+                self._empty_since[zone.zone_id] = None
+                self._unattended_alerted.discard(zone.zone_id)
+                continue
+            since = self._empty_since.get(zone.zone_id)
+            if since is None:
+                exits = [v.exit_s for v in self.visits if v.zone_id == zone.zone_id and v.exit_s is not None]
+                since = max(exits, default=t)
+                self._empty_since[zone.zone_id] = since
+            if t - since >= zone.unattended_limit_s and zone.zone_id not in self._unattended_alerted:
+                self._unattended_alerted.add(zone.zone_id)
+                events.append(
+                    self._make_event(
+                        EVENT_UNATTENDED,
+                        NO_PERSON,
+                        zone,
+                        t,
+                        f"'{zone.name}' has been empty for {t - since:.1f} s (limit "
+                        f"{zone.unattended_limit_s:g} s, since {format_timestamp(since)}).",
+                        frame_bgr,
+                    )
+                )
+        return events
+
     def _open_visit(self, visit: _ZoneVisit, zone: ZoneDef, track_id: int) -> None:
         visit.record = ZoneVisitRecord(
             visit_no=len(self.visits) + 1,
@@ -694,7 +757,8 @@ class EventEngine:
         if frame_bgr is not None:
             path = self._save_snapshot(frame_bgr, event)
             event.snapshot_path = str(path) if path else None
-        self._counts[zone.zone_id][event_type] += 1
+        counts = self._counts[zone.zone_id]
+        counts[event_type] = counts.get(event_type, 0) + 1
         self.events.append(event)
         return event
 
@@ -715,8 +779,9 @@ class EventEngine:
 
             img_h, img_w = image.shape[:2]
             header = (
-                f"{event.event_type} | ID {event.track_id} | {_ascii(event.zone_name)} | "
-                f"video {event.timestamp_label}"
+                f"{event.event_type} | "
+                + ("" if event.track_id == NO_PERSON else f"ID {event.track_id} | ")
+                + f"{_ascii(event.zone_name)} | video {event.timestamp_label}"
             )
             font = cv2.FONT_HERSHEY_SIMPLEX
             scale = max(0.5, img_w / 1600)

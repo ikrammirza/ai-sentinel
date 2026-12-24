@@ -70,12 +70,13 @@ def track_objects(
     Returns detections for TARGET_CLASSES (or only people if people_only) whose
     confidence >= conf. Each detection is a dict with: class_id, label (upper-case),
     confidence (0-1), bbox (x1, y1, x2, y2) and track_id (int, or None when the
-    tracker has not confirmed a track for that box yet).
+    tracker has not confirmed a track for that box yet). With a pose model only people are
+    returned, each with 'keypoints': a 17x3 array of x, y (pixels) and confidence.
     """
     if frame_bgr is None or frame_bgr.size == 0:
         return []
 
-    classes = [PERSON_CLASS_ID] if people_only else list(TARGET_CLASSES)
+    classes = [PERSON_CLASS_ID] if people_only or model.task == "pose" else list(TARGET_CLASSES)
 
     try:
         results = model.track(
@@ -103,6 +104,8 @@ def track_objects(
     # boxes.id is None when the tracker produced no confirmed tracks for this frame.
     track_ids = boxes.id.cpu().numpy().astype(int) if boxes.id is not None else None
 
+    keypoints = results[0].keypoints.data.cpu().numpy() if results[0].keypoints is not None else None
+
     height, width = frame_bgr.shape[:2]
     detections: list[dict] = []
     for i in range(len(xyxy)):
@@ -125,6 +128,7 @@ def track_objects(
                     int(max(0, min(height - 1, y2))),
                 ),
                 "track_id": int(track_ids[i]) if track_ids is not None else None,
+                "keypoints": keypoints[i] if keypoints is not None else None,
             }
         )
 

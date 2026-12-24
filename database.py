@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from activity import ActivitySegment
 from event_engine import SecurityEvent, ZoneVisitRecord
 
 RUN_RUNNING = "running"
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS zones (
     polygon TEXT NOT NULL,
     color TEXT NOT NULL,
     loiter_s REAL NOT NULL,
+    inactive_s REAL NOT NULL DEFAULT 0,
+    unattended_s REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (camera_id, position)
 );
 CREATE TABLE IF NOT EXISTS runs (
@@ -67,6 +70,16 @@ CREATE TABLE IF NOT EXISTS events (
     snapshot_path TEXT,
     PRIMARY KEY (run_id, event_id)
 );
+CREATE TABLE IF NOT EXISTS activities (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    segment_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    activity TEXT NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    inactive_s REAL NOT NULL,
+    PRIMARY KEY (run_id, segment_no)
+);
 """
 
 
@@ -76,6 +89,11 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Databases created before activity rules existed lack these columns.
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(zones)")}
+            for column in ("inactive_s", "unattended_s"):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE zones ADD COLUMN {column} REAL NOT NULL DEFAULT 0")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -106,14 +124,25 @@ class Database:
         return [row["name"] for row in rows]
 
     def save_zones(self, camera: str, zones: list[dict]) -> None:
-        """Replace the camera's saved zones (dicts with name, type, points, color, loiter_s)."""
+        """Replace the camera's saved zones (dicts as returned by load_zones)."""
         with self._connect() as conn:
             camera_id = self._camera_id(conn, camera)
             conn.execute("DELETE FROM zones WHERE camera_id = ?", (camera_id,))
             conn.executemany(
-                "INSERT INTO zones VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO zones (camera_id, position, name, zone_type, polygon, color, loiter_s, "
+                "inactive_s, unattended_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (camera_id, i, z["name"].strip(), z["type"], json.dumps(z["points"]), z["color"], z["loiter_s"])
+                    (
+                        camera_id,
+                        i,
+                        z["name"].strip(),
+                        z["type"],
+                        json.dumps(z["points"]),
+                        z["color"],
+                        z["loiter_s"],
+                        z["inactive_s"],
+                        z["unattended_s"],
+                    )
                     for i, z in enumerate(zones)
                 ],
             )
@@ -133,6 +162,8 @@ class Database:
                 "points": [tuple(point) for point in json.loads(row["polygon"])],
                 "color": row["color"],
                 "loiter_s": row["loiter_s"],
+                "inactive_s": row["inactive_s"],
+                "unattended_s": row["unattended_s"],
             }
             for row in rows
         ]
@@ -154,6 +185,7 @@ class Database:
         processed_until_s: float,
         visits: list[ZoneVisitRecord],
         events: list[SecurityEvent],
+        activities: list[ActivitySegment] | None = None,
     ) -> None:
         """Store the run's current results. Safe to call repeatedly while it is running."""
         with self._connect() as conn:
@@ -173,5 +205,12 @@ class Database:
                 [
                     (run_id, e.event_id, e.event_type, e.track_id, e.zone_name, e.timestamp_s, e.description, e.snapshot_path)
                     for e in events
+                ],
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO activities VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (run_id, a.segment_no, a.track_id, a.activity, a.start_s, a.end_s, a.inactive_s)
+                    for a in activities or []
                 ],
             )

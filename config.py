@@ -81,6 +81,19 @@ LOST_TRACK_TIMEOUT_S = 2.0
 # Used for event timestamps only when the video does not report its FPS.
 FALLBACK_FPS = 25.0
 
+# ---------- Activity ----------
+# Speeds and distances are in torso lengths, so they do not depend on camera distance.
+ACTIVITY_WINDOW_S = 1.5  # video seconds of movement looked at for each decision
+ACTIVITY_CONFIRM_S = 0.6  # a new activity must last this long before it is accepted
+POSTURE_HOLD_S = 3.0  # keep the last posture this long when the legs are hidden
+WALKING_SPEED = 0.5  # hip speed (torso lengths per second) that counts as walking
+STILL_BODY_SPEED = 0.3  # above this hip speed a person is never "inactive"
+STILL_ARM_SPREAD = 0.04  # arm movement (torso lengths) below this counts as no movement
+
+# Rules given to new workstation zones, in video seconds. 0 turns a rule off.
+WORKSTATION_INACTIVE_S = 60.0  # a worker inside does not move
+WORKSTATION_UNATTENDED_S = 300.0  # nobody is inside
+
 # ---------- Snapshots ----------
 SNAPSHOT_MAX_WIDTH = 1280
 SNAPSHOT_JPEG_QUALITY = 85

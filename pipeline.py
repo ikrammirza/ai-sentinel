@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from activity import ActivityMonitor
 from detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
 from event_engine import EventEngine, SecurityEvent
 from tracker import reset_tracking, track_objects
@@ -44,8 +45,9 @@ def process_video(
     imgsz: int = DEFAULT_IMGSZ,
     people_only: bool = False,
     frame_step: int = 1,
+    monitor: ActivityMonitor | None = None,
 ) -> Iterator[FrameResult]:
-    """Yield one FrameResult per processed frame.
+    """Yield one FrameResult per processed frame. A monitor needs a pose model.
 
     Wrap the generator in contextlib.closing() so the video is released at once when the
     caller stops early.
@@ -68,10 +70,17 @@ def process_video(
             detections = track_objects(model, frame, conf, imgsz, people_only)
             infer_ms = (time.perf_counter() - started) * 1000.0
 
-            annotated = draw_detections(frame, detections)
-            engine.draw_zones(annotated)
+            if monitor is not None:  # like the zone counts, labels show the previous frame's state
+                activities = monitor.current()
+                for det in detections:
+                    if det["track_id"] in activities:
+                        det["activity"] = activities[det["track_id"]][0]
+
+            annotated = draw_detections(engine.draw_zones(frame), detections)  # labels stay on top
             timestamp_s = frame_idx / fps
             new_events = engine.update(detections, timestamp_s, annotated)
+            if monitor is not None:
+                new_events = new_events + monitor.update(detections, timestamp_s, annotated)
             yield FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
     finally:
         cap.release()

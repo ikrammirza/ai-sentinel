@@ -14,6 +14,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
 
 MODEL_NAME = "yolov8n.pt"
+POSE_MODEL_NAME = "yolov8n-pose.pt"  # people only, with 17 body keypoints each
 DEFAULT_CONFIDENCE = 0.35
 DEFAULT_IMGSZ = 640
 DEVICE = "cpu"
@@ -63,7 +64,7 @@ def _use_fast_cpu_path() -> None:
 
 
 def load_model(model_path: str = MODEL_NAME) -> "YOLO":
-    """Load the pretrained YOLOv8n model on CPU and warm it up.
+    """Load a pretrained YOLOv8n model (detection or pose) on CPU and warm it up.
 
     The weights are downloaded automatically on first use (needs internet).
     Raises DetectorError on any failure.
@@ -79,7 +80,8 @@ def load_model(model_path: str = MODEL_NAME) -> "YOLO":
         _use_fast_cpu_path()
         model = YOLO(model_path)
         names = model.names  # dict: class id -> name
-        for class_id, expected in TARGET_CLASSES.items():
+        required = {0: "person"} if model.task == "pose" else TARGET_CLASSES
+        for class_id, expected in required.items():
             if names.get(class_id) != expected:
                 raise DetectorError(
                     f"Unexpected class map in '{model_path}': id {class_id} is "
@@ -162,7 +164,8 @@ def detect_objects(
 def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray:
     """Return a copy of the frame with boxes, class labels and confidence drawn.
 
-    Person detections that carry a 'track_id' are labelled like 'ID 3 PERSON 87%'.
+    Person detections that carry a 'track_id' are labelled like 'ID 3 PERSON 87%', or
+    'ID 3 SITTING' when they also carry an 'activity'.
     """
     annotated = frame_bgr.copy()
     height, width = annotated.shape[:2]
@@ -179,7 +182,8 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
         text = f"{det['label']} {det['confidence'] * 100:.0f}%"
         track_id = det.get("track_id")
         if det["label"] == "PERSON" and track_id is not None:
-            text = f"ID {track_id} {text}"
+            activity = det.get("activity")
+            text = f"ID {track_id} {activity.upper() if activity else text}"
 
         (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
         pad = 3
@@ -189,13 +193,14 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
         if label_top < 0:
             label_top = y1
         label_bottom = label_top + text_h + baseline + 2 * pad
-        label_right = min(width - 1, x1 + text_w + 2 * pad)
+        label_left = max(0, min(x1, width - 1 - text_w - 2 * pad))
+        label_right = min(width - 1, label_left + text_w + 2 * pad)
 
-        cv2.rectangle(annotated, (x1, label_top), (label_right, label_bottom), color, cv2.FILLED)
+        cv2.rectangle(annotated, (label_left, label_top), (label_right, label_bottom), color, cv2.FILLED)
         cv2.putText(
             annotated,
             text,
-            (x1 + pad, label_bottom - baseline - pad),
+            (label_left + pad, label_bottom - baseline - pad),
             font,
             font_scale,
             (0, 0, 0),

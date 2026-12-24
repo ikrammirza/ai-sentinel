@@ -1,7 +1,8 @@
 """AI Sentinel: Streamlit interface.
 
 Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
-zone alerts, and zone analytics (occupancy, time per zone, movement between zones).
+zone alerts, zone analytics (occupancy, time per zone, movement between zones) and activity
+analysis (standing, walking, sitting, inactivity).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+import altair as alt
 import cv2
 import pandas as pd
 import streamlit as st
@@ -26,11 +28,22 @@ except ImportError:  # optional: the text-based polygon editor still works witho
     HAS_CLICK_CANVAS = False
 
 import config
+from activity import (
+    ACTIVITIES,
+    SITTING,
+    STANDING,
+    UNKNOWN,
+    WALKING,
+    ActivityMonitor,
+    summarize_people,
+    summarize_zone_activity,
+)
 from database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
 from detector import (
     DEFAULT_CONFIDENCE,
     DEFAULT_IMGSZ,
     MODEL_NAME,
+    POSE_MODEL_NAME,
     DetectorError,
     load_model,
     summarize_detections,
@@ -41,7 +54,9 @@ from event_engine import (
     END_RUN,
     EVENT_ENTRY,
     EVENT_EXIT,
+    EVENT_INACTIVITY,
     EVENT_LOITERING,
+    EVENT_UNATTENDED,
     EventEngine,
     ZoneConfigError,
     ZoneDef,
@@ -74,6 +89,7 @@ config.ALERT_DIR.mkdir(parents=True, exist_ok=True)
 DISPLAY_MAX_WIDTH = 960  # annotated frames are downscaled to this width for the browser
 ZONE_CANVAS_WIDTH = 640  # width (px) of the clickable zone editor image
 ANALYTICS_REFRESH_S = 1.0  # how often the zone analytics tables are redrawn during a run
+TIMELINE_MAX_PEOPLE = 20  # people shown in the activity timeline (longest tracked first)
 DB_SAVE_INTERVAL_S = 5.0  # how often results are saved during a run
 
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
@@ -118,7 +134,16 @@ STATUS_LABELS = {
     "error": "● ERROR: video rejected",
 }
 
-EVENT_ICONS = {EVENT_ENTRY: "🚨", EVENT_LOITERING: "⏱️", EVENT_EXIT: "🚪"}
+EVENT_ICONS = {
+    EVENT_ENTRY: "🚨",
+    EVENT_LOITERING: "⏱️",
+    EVENT_EXIT: "🚪",
+    EVENT_INACTIVITY: "💤",
+    EVENT_UNATTENDED: "🪑",
+}
+
+# Checked for colour-blind separation and contrast on the app's dark background.
+ACTIVITY_COLORS = {STANDING: "#3987e5", WALKING: "#d95926", SITTING: "#199e70", UNKNOWN: "#6b7280"}
 
 
 def render_status(state: str) -> None:
@@ -157,6 +182,7 @@ def new_stats() -> dict:
         "video_time_s": 0.0,
         "zone_status": [],  # one dict per zone: occupants and event counts
         "event_counts": {},  # totals over all zones
+        "activities_now": {},  # track id -> (activity, seconds without movement)
         "db_error": "",
     }
 
@@ -166,12 +192,14 @@ def reset_detection() -> None:
     st.session_state.det_stats = None
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # event-engine state is discarded with the run
+    st.session_state.det_monitor = None
 
 
 def start_detection() -> None:
     st.session_state.det_stats = new_stats()
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # a fresh engine is created when the run starts
+    st.session_state.det_monitor = None
     st.session_state.det_state = "running"
 
 
@@ -187,7 +215,8 @@ if "det_state" not in st.session_state:
 
 # ---------- Zone state ----------
 # st.session_state.zones is the single source of truth: a list of dicts
-#   {"id", "name", "type", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s"}.
+#   {"id", "name", "type", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s",
+#    "inactive_s", "unattended_s"}.
 # Widgets for the SELECTED zone are keyed by its id and write back into that zone's dict only,
 # so editing one zone never touches the others.
 def _new_zone_id() -> str:
@@ -211,7 +240,15 @@ def _next_zone_color() -> str:
     return config.ZONE_PALETTE_HEX[len(st.session_state.zones) % len(config.ZONE_PALETTE_HEX)]
 
 
-def _make_zone(name=None, points=None, color=None, loiter_s=None, zone_type=None) -> dict:
+def _make_zone(
+    name=None,
+    points=None,
+    color=None,
+    loiter_s=None,
+    zone_type=None,
+    inactive_s=config.WORKSTATION_INACTIVE_S,
+    unattended_s=config.WORKSTATION_UNATTENDED_S,
+) -> dict:
     return {
         "id": _new_zone_id(),
         "name": name or _next_zone_name(),
@@ -219,6 +256,8 @@ def _make_zone(name=None, points=None, color=None, loiter_s=None, zone_type=None
         "points": [tuple(p) for p in (points or [])],
         "color": color or _next_zone_color(),
         "loiter_s": float(loiter_s if loiter_s is not None else config.LOITERING_THRESHOLD_S),
+        "inactive_s": float(inactive_s),
+        "unattended_s": float(unattended_s),
     }
 
 
@@ -252,7 +291,12 @@ def _load_saved_zones(camera: str) -> bool:
     saved = get_db().load_zones(camera)
     if saved:
         _set_zones(
-            [_make_zone(z["name"], z["points"], z["color"], z["loiter_s"], z["type"]) for z in saved]
+            [
+                _make_zone(
+                    z["name"], z["points"], z["color"], z["loiter_s"], z["type"], z["inactive_s"], z["unattended_s"]
+                )
+                for z in saved
+            ]
         )
     return bool(saved)
 
@@ -358,6 +402,11 @@ def check_zones(zones: list[dict]) -> list[str]:
 def get_model():
     """Load YOLO once per server process; never called inside the frame loop's body."""
     return load_model(MODEL_NAME)
+
+
+@st.cache_resource(show_spinner="Loading the pose model (the first run downloads the weights)...")
+def get_pose_model():
+    return load_model(POSE_MODEL_NAME)
 
 
 def to_display_rgb(frame_bgr):
@@ -467,7 +516,13 @@ def render_live_stats(ui: dict, stats: dict) -> None:
     ui["vtime"].metric("Video time", format_timestamp(stats.get("video_time_s", 0.0)))
 
     avg_ms = stats["infer_total_ms"] / stats["processed"] if stats["processed"] else 0.0
-    active = ", ".join(f"#{pid}" for pid in stats["active_ids"]) or "none"
+    activities = stats["activities_now"]
+    active = (
+        ", ".join(
+            f"#{pid} {activities[pid][0]}" if pid in activities else f"#{pid}" for pid in stats["active_ids"]
+        )
+        or "none"
+    )
     if stats["by_category_now"]:
         categories = " · ".join(
             f"{label} ×{count}" for label, count in sorted(stats["by_category_now"].items())
@@ -592,6 +647,139 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
         )
 
 
+def activity_timeline(segments: list) -> alt.LayerChart:
+    """One row per person; coloured bars show what they were doing over the video."""
+    tracked: dict[int, float] = {}
+    for segment in segments:
+        tracked[segment.track_id] = tracked.get(segment.track_id, 0.0) + segment.duration_s
+    shown = sorted(sorted(tracked, key=tracked.get, reverse=True)[:TIMELINE_MAX_PEOPLE])
+    end = max((segment.end_s for segment in segments), default=0.0)
+    data = pd.DataFrame(
+        [
+            {
+                "Person": f"ID {s.track_id}",
+                "Activity": s.activity.capitalize(),
+                "start": s.start_s,
+                "end": s.end_s,
+                "From": format_timestamp(s.start_s),
+                "To": format_timestamp(s.end_s),
+                "Seconds": round(s.duration_s, 1),
+                "No movement (s)": round(s.inactive_s, 1),
+                "Label": s.activity.capitalize() if s.duration_s >= 0.12 * end else "",
+            }
+            for s in segments
+            if s.track_id in shown and s.duration_s > 0
+        ],
+        columns=["Person", "Activity", "start", "end", "From", "To", "Seconds", "No movement (s)", "Label"],
+    )
+    base = alt.Chart(data).encode(
+        y=alt.Y(
+            "Person:N",
+            sort=[f"ID {track_id}" for track_id in shown],
+            title=None,
+            axis=alt.Axis(ticks=False, domain=False),
+        )
+    )
+    bars = base.mark_bar(size=20, cornerRadius=3, stroke="#0a1128", strokeWidth=2).encode(
+        x=alt.X("start:Q", title="Video time (seconds)", scale=alt.Scale(domain=[0, max(end, 0.1)])),
+        x2="end:Q",
+        color=alt.Color(
+            "Activity:N",
+            scale=alt.Scale(
+                domain=[a.capitalize() for a in ACTIVITIES], range=[ACTIVITY_COLORS[a] for a in ACTIVITIES]
+            ),
+            legend=alt.Legend(orient="top", title=None),
+        ),
+        tooltip=["Person", "Activity", "From", "To", "Seconds", "No movement (s)"],
+    )
+    labels = base.mark_text(align="left", dx=8, color="#ffffff").encode(x="start:Q", text="Label:N")
+    return (
+        (bars + labels)
+        .properties(height=alt.Step(32), background="#0a1128")
+        .configure_axis(labelColor="#dbe4ff", titleColor="#8fa3d6", gridColor="#1b274d")
+        .configure_legend(labelColor="#dbe4ff")
+        .configure_view(stroke=None)
+    )
+
+
+def render_activity(container, engine, monitor, now_s: float, run_ended: bool = False) -> None:
+    """Show time per activity for people and zones, and the timeline after the run."""
+    with container.container():
+        st.markdown("#### Activity")
+        if engine is None:
+            st.caption("Standing, walking, sitting and inactivity appear here during analysis.")
+            return
+        if monitor is None:
+            st.caption("Activity analysis was off for this run.")
+            return
+        if not monitor.segments:
+            st.caption("No tracked people yet.")
+            return
+
+        if run_ended:
+            st.markdown("**Timeline**")
+            st.altair_chart(activity_timeline(monitor.segments), use_container_width=True, theme=None)
+            people_count = len({segment.track_id for segment in monitor.segments})
+            if people_count > TIMELINE_MAX_PEOPLE:
+                st.caption(f"Showing the {TIMELINE_MAX_PEOPLE} longest-tracked of {people_count} track IDs.")
+
+        def columns(row: dict) -> dict:
+            return {f"{activity.capitalize()} (s)": round(row[activity], 1) for activity in ACTIVITIES}
+
+        st.markdown("**Time per person**")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"Track ID": row["track_id"], **columns(row), "No movement (s)": round(row["inactive"], 1)}
+                    for row in summarize_people(monitor.segments)
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+        by_zone = summarize_zone_activity(monitor.segments, engine.visits, now_s)
+        if by_zone:
+            st.markdown("**Time per zone**")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {"Zone": zone.name, **columns(by_zone[zone.zone_id])}
+                        for zone in engine.zones
+                        if zone.zone_id in by_zone
+                    ]
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        if not run_ended:
+            return
+        with st.expander(f"Activity log ({len(monitor.segments)} entries)"):
+            log = pd.DataFrame(
+                [
+                    {
+                        "Track ID": s.track_id,
+                        "Activity": s.activity.capitalize(),
+                        "From": format_timestamp(s.start_s),
+                        "To": format_timestamp(s.end_s),
+                        "Duration (s)": round(s.duration_s, 1),
+                        "No movement (s)": round(s.inactive_s, 1),
+                    }
+                    for s in monitor.segments
+                ]
+            )
+            st.dataframe(log, hide_index=True, use_container_width=True)
+            st.download_button(
+                "Download activity log (CSV)",
+                log.to_csv(index=False).encode("utf-8"),
+                file_name="ai_sentinel_activity.csv",
+                mime="text/csv",
+            )
+        st.caption(
+            "Activity is estimated from body position and can be wrong. 'Unknown' means the legs were not "
+            "visible enough. Use a fixed camera: a moving camera can look like walking."
+        )
+
+
 def render_event_panel(container, engine, allow_download: bool = False) -> None:
     """Show the latest alerts (with snapshots) and the full event history."""
     with container.container():
@@ -599,7 +787,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
         if engine is None or not engine.events:
             st.caption(
                 "No security events yet. Events appear here when a tracked person enters "
-                "a restricted or hazard zone."
+                "a restricted or hazard zone, or when a workstation rule is broken."
             )
             if engine is not None and engine.last_error:
                 st.warning(engine.last_error)
@@ -613,7 +801,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
                 st.markdown(
                     f"**{icon} {event.event_type}**  \n"
                     f"Zone **{event.zone_name}**  \n"
-                    f"Track ID **{event.track_id}** · video time **{event.timestamp_label}**"
+                    f"Track ID **{event.track_label}** · video time **{event.timestamp_label}**"
                 )
                 if event.snapshot_path and Path(event.snapshot_path).is_file():
                     st.image(event.snapshot_path, use_container_width=True)
@@ -778,10 +966,17 @@ with st.sidebar:
         disabled=is_running,
         help="Smaller is faster on CPU but may miss small or distant objects.",
     )
+    analyse_activity = st.checkbox(
+        "Analyse activity",
+        value=True,
+        disabled=is_running,
+        help="Recognises standing, walking, sitting and inactivity. Uses a pose model that detects "
+        "people only, so vehicles and bags are not reported.",
+    )
     people_only = st.checkbox(
         "Track people only",
         value=False,
-        disabled=is_running,
+        disabled=is_running or analyse_activity,
         help="Off: all 9 supported classes are detected, and IDs are shown for people. "
         "On: only people are detected and tracked (faster, and person IDs are never skipped "
         "because of vehicles or bags).",
@@ -892,6 +1087,33 @@ with st.sidebar:
             )
         )
 
+        if selected_zone["type"] == "workstation":
+            selected_zone["inactive_s"] = float(
+                st.number_input(
+                    "Inactivity alert (seconds, 0 = off)",
+                    min_value=0.0,
+                    max_value=36000.0,
+                    value=float(selected_zone["inactive_s"]),
+                    step=5.0,
+                    key=f"zone_inactive_{zone_id}",
+                    disabled=is_running or not analyse_activity,
+                    help="Alert when a worker inside does not move for this long. Only judged while "
+                    "at least one arm is visible. Needs 'Analyse activity'.",
+                )
+            )
+            selected_zone["unattended_s"] = float(
+                st.number_input(
+                    "Unattended alert (seconds, 0 = off)",
+                    min_value=0.0,
+                    max_value=36000.0,
+                    value=float(selected_zone["unattended_s"]),
+                    step=5.0,
+                    key=f"zone_unattended_{zone_id}",
+                    disabled=is_running,
+                    help="Alert when nobody is in this workstation for this long.",
+                )
+            )
+
         # Keep the polygon text box in sync with the clicked corners. This must happen BEFORE the
         # text_area below is created (Streamlit forbids changing a widget's value afterwards).
         text_key = f"zone_text_{zone_id}"
@@ -950,7 +1172,7 @@ with st.sidebar:
 
     st.caption(
         "Settings are locked while processing. Press Stop to change them.\n\n"
-        f"Model: {MODEL_NAME} (COCO, CPU) · Tracker: ByteTrack"
+        f"Model: {POSE_MODEL_NAME if analyse_activity else MODEL_NAME} (COCO, CPU) · Tracker: ByteTrack"
     )
 
 # ---------- Zone editor / preview ----------
@@ -1119,6 +1341,7 @@ ui = {
     "zones": st.empty(),
     "alerts": st.empty(),
     "analytics": st.empty(),
+    "activity": st.empty(),
     "table": st.empty(),
 }
 
@@ -1134,6 +1357,13 @@ if det_state != "running":
     render_event_panel(ui["alerts"], engine, allow_download=run_ended)
     render_zone_analytics(
         ui["analytics"], engine, stats["video_time_s"] if stats else 0.0, allow_download=run_ended
+    )
+    render_activity(
+        ui["activity"],
+        engine,
+        st.session_state.get("det_monitor"),
+        stats["video_time_s"] if stats else 0.0,
+        run_ended=run_ended,
     )
     if stats and stats["db_error"]:
         st.warning(f"The results of this run were not fully saved: {stats['db_error']}")
@@ -1208,7 +1438,7 @@ if det_state != "running":
 else:
     # ----- Processing loop (state == "running") -----
     try:
-        model = get_model()
+        model = get_pose_model() if analyse_activity else get_model()
     except DetectorError as exc:
         st.session_state.det_state = "error"
         st.session_state.det_error = f"Could not load the YOLO model: {exc}"
@@ -1228,6 +1458,8 @@ else:
                 color_hex=z["color"],
                 loiter_threshold_s=float(z["loiter_s"]),
                 zone_type=z["type"],
+                inactive_limit_s=z["inactive_s"] if z["type"] == "workstation" else 0.0,
+                unattended_limit_s=z["unattended_s"] if z["type"] == "workstation" else 0.0,
             )
             for z in st.session_state.zones
         ]
@@ -1242,8 +1474,11 @@ else:
         st.session_state.det_error = f"Invalid zone configuration: {exc}"
         st.rerun()
     st.session_state.det_engine = engine  # fresh engine: no state carried over from earlier runs
+    monitor = ActivityMonitor(engine) if analyse_activity else None
+    st.session_state.det_monitor = monitor
     render_event_panel(ui["alerts"], engine)
     render_zone_analytics(ui["analytics"], engine, 0.0)
+    render_activity(ui["activity"], engine, monitor, 0.0)
 
     stats = st.session_state.det_stats
     total_frames = metadata["frame_count"]
@@ -1261,7 +1496,14 @@ else:
         if run_id is None:
             return
         try:
-            get_db().save_run(run_id, status, stats["video_time_s"], engine.visits, engine.events)
+            get_db().save_run(
+                run_id,
+                status,
+                stats["video_time_s"],
+                engine.visits,
+                engine.events,
+                monitor.segments if monitor else None,
+            )
             stats["db_error"] = ""
         except sqlite3.Error as exc:
             stats["db_error"] = str(exc)
@@ -1269,7 +1511,7 @@ else:
     run_status = RUN_STOPPED  # kept when Streamlit interrupts the loop (Stop / Reset)
     start_time = last_analytics = last_save = time.perf_counter()
     frames = process_video(
-        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step
+        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor
     )
     try:
         with closing(frames):
@@ -1288,6 +1530,7 @@ else:
                 stats["video_time_s"] = result.timestamp_s
                 stats["zone_status"] = engine.zone_status(result.timestamp_s)
                 stats["event_counts"] = engine.counts()
+                stats["activities_now"] = monitor.current() if monitor else {}
 
                 if now - last_save >= DB_SAVE_INTERVAL_S:
                     save_results(RUN_RUNNING)
@@ -1302,6 +1545,7 @@ else:
                     render_event_panel(ui["alerts"], engine)
                 if now - last_analytics >= ANALYTICS_REFRESH_S:
                     render_zone_analytics(ui["analytics"], engine, result.timestamp_s)
+                    render_activity(ui["activity"], engine, monitor, result.timestamp_s)
                     last_analytics = now
         run_status = RUN_FINISHED
     except (DetectorError, VideoProcessingError, ZoneConfigError, cv2.error) as exc:
