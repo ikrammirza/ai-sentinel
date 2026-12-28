@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sentinel import config
 from sentinel.storage.database import SESSION_PAUSED, SESSION_QUEUED, SESSION_RUNNING, Database
-from sentinel.storage.migrate import V2, V3, V4
+from sentinel.storage.migrate import LATEST, V2, V3, V4
 from sentinel.ui.theme import CUSTOM_CSS
 
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
@@ -35,9 +35,9 @@ except sqlite3.Error as exc:
     st.error(f"The database could not be opened: {exc}")
     st.stop()
 
-if version < V4:
+if version < LATEST:
     st.warning(
-        "The database needs an update before monitoring can be used. Stop the app and live monitoring, "
+        "The database needs an update before monitoring and worker identification can be used. Stop the app and live monitoring, "
         "then run this command in the project folder:"
     )
     st.code(f'python -m sentinel.storage.migrate "{config.DB_PATH}" --confirm-real', language="bash")

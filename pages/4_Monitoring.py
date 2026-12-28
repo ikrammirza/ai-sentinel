@@ -2,7 +2,8 @@
 for analysis, and follow each monitoring session: its labelled picture and what it recorded.
 
 The runner (python service.py) does the analysis, so it continues when the browser is closed. People
-are shown by their tracker number ("Person 7"); assigning workers to them comes in a later step.
+are shown by their tracker number ("Person 7") until the operator says which worker they are (database
+version 5): for the whole track or from a moment on, or "not a worker". Corrections keep the history.
 """
 
 from __future__ import annotations
@@ -34,10 +35,11 @@ from sentinel.storage.database import (
     SESSION_QUEUED,
     SESSION_RUNNING,
     Database,
+    IdentityLink,
     MonitoringSession,
     SessionError,
 )
-from sentinel.storage.migrate import V4
+from sentinel.storage.migrate import V4, V5
 from sentinel.ui.theme import CUSTOM_CSS
 from sentinel.vision.cameras import OFFLINE, ONLINE
 from sentinel.zones.presence import END_LEFT, END_LOST, END_RUN
@@ -71,8 +73,10 @@ if db.schema_version() < V4:
     st.caption("The command backs up the database first and keeps all workers, cameras, zones and history.")
     st.stop()
 
+identity = db.schema_version() >= V5  # identity links exist from database version 5 on
 state = st.session_state
 state.setdefault("monitor_selected", None)
+state.setdefault("monitor_identity_version", 0)
 state.setdefault("monitor_upload_version", 0)
 if state.get("monitor_notice"):
     level, text = state.monitor_notice
@@ -131,6 +135,41 @@ def progress_text(session: MonitoringSession) -> str:
 def session_label(session: MonitoringSession) -> str:
     kind = "Live" if session.kind == SESSION_LIVE else session.source_label
     return f"#{session.id} · {session.camera_name} · {kind} · {STATUS_LABELS.get(session.status, session.status)}"
+
+
+def link_text(session: MonitoringSession, link: IdentityLink, with_range: bool = True) -> str:
+    who = "Not a worker" if link.worker_id is None else f"{link.worker_name} ({link.worker_code})"
+    if not with_range or (link.from_s == 0 and link.to_s is None):
+        return who
+    return f"{who} from {moment(session, link.from_s)}" + (f" to {moment(session, link.to_s)}" if link.to_s is not None else "")
+
+
+def identity_text(session: MonitoringSession, links: list[IdentityLink]) -> str:
+    return "; ".join(link_text(session, link) for link in links) if links else "not identified"
+
+
+def parse_moment(session: MonitoringSession, text: str) -> float:
+    """Session seconds from a time typed as shown on this page: the time of day (H:MM or H:MM:SS)
+    when the session's start is known, otherwise video time (M:SS, H:MM:SS or seconds)."""
+    try:
+        parts = [float(part) for part in text.strip().split(":")]
+    except ValueError:
+        raise ValueError("Type a time such as 10:32:05 or 0:12:31.") from None
+    if not parts or len(parts) > 3 or any(part < 0 for part in parts):
+        raise ValueError("Type a time such as 10:32:05 or 0:12:31.")
+    if session.wall_clock_known and session.started_at:
+        if len(parts) == 1:
+            raise ValueError("Type the time of day, such as 10:32 or 10:32:05.")
+        start = datetime.fromisoformat(session.started_at)
+        hours, minutes, seconds = (parts + [0.0])[:3]
+        clock = datetime.combine(start.date(), datetime.min.time()) + timedelta(hours=hours, minutes=minutes, seconds=seconds)
+        if clock < start:
+            clock += timedelta(days=1)  # after midnight
+        return (clock - start).total_seconds()
+    total = 0.0
+    for part in parts:
+        total = total * 60 + part
+    return total
 
 
 def session_picture(session: MonitoringSession) -> Path:
@@ -343,7 +382,7 @@ chosen = st.selectbox(
 state.monitor_selected = chosen
 
 
-def people_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
+def people_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
     """One row per tracked person: visible time, time in each zone, entries, exits and posture."""
     now_s = session.processed_until_s
     zone_names = list(dict.fromkeys(v["zone_name"] for v in facts["visits"]))
@@ -373,6 +412,7 @@ def people_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
         r = rows[track_id]
         line = {
             "Person": f"Person {track_id}",
+            **({"Worker": identity_text(session, links.get(track_id, []))} if identity else {}),
             "First seen": moment(session, r.get("first")),
             "Last seen": moment(session, r.get("last")),
             "Visible": duration(r["visible"]),
@@ -384,11 +424,19 @@ def people_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
     return pd.DataFrame(table)
 
 
-def visits_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
+def worker_at(session: MonitoringSession, links: list[IdentityLink], t: float) -> str:
+    for link in links:
+        if link.covers(t):
+            return link_text(session, link, with_range=False)
+    return "not identified"
+
+
+def visits_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {
                 "Person": f"Person {v['track_id']}",
+                **({"Worker": worker_at(session, links.get(v["track_id"], []), v["entry_s"])} if identity else {}),
                 "Zone": v["zone_name"],
                 "Entered": moment(session, v["entry_s"]),
                 "How": "first seen inside" if v["entry_kind"] == ENTRY_FIRST_SEEN_INSIDE else "walked in",
@@ -399,6 +447,14 @@ def visits_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
             for v in facts["visits"]
         ]
     )
+
+
+def current_links(session_id: int) -> dict[int, list[IdentityLink]]:
+    links: dict[int, list[IdentityLink]] = {}
+    if identity:
+        for link in db.track_links(session_id):
+            links.setdefault(link.track_id, []).append(link)
+    return links
 
 
 def act(session_id: int, request: str) -> None:
@@ -467,14 +523,15 @@ def session_view(session_id: int) -> None:
                 st.caption("The first picture is on its way.")
 
         facts = db.session_facts(session.id)
+        links = current_links(session.id)
         if facts["tracks"]:
             st.markdown("**People seen**")
-            st.dataframe(people_table(session, facts), hide_index=True, width="stretch")
+            st.dataframe(people_table(session, facts, links), hide_index=True, width="stretch")
             st.caption("Visible: time the person was actually in view. People are numbered per session; "
                        "the same person can get a new number after being hidden.")
             if facts["visits"]:
                 with st.expander(f"Zone visits ({len(facts['visits'])})"):
-                    st.dataframe(visits_table(session, facts), hide_index=True, width="stretch")
+                    st.dataframe(visits_table(session, facts, links), hide_index=True, width="stretch")
         elif session.status != SESSION_QUEUED:
             st.caption("Nobody seen yet.")
 
@@ -499,3 +556,107 @@ def session_view(session_id: int) -> None:
 
 
 session_view(chosen)
+
+
+# ---------- who is who ----------
+def identity_panel(session_id: int) -> None:
+    """Say which worker a tracked person is. Not a fragment, so choices are not reset while typing."""
+    st.subheader("Who is who")
+    if not identity:
+        st.info("Identifying workers needs the database update to version 5. Stop the app and monitoring, then run: "
+                f'python -m sentinel.storage.migrate "{config.DB_PATH}" --confirm-real')
+        return
+    session = db.get_session(session_id)
+    if session is None:
+        return
+    facts = db.session_facts(session_id)
+    if not facts["tracks"]:
+        st.caption("Nobody has been seen in this session yet." + (" The list refreshes when you use the page."
+                                                                  if session.status not in SESSION_FINAL else ""))
+        return
+    links = current_links(session_id)
+    tracks = sorted(facts["tracks"], key=lambda track: -track["last_s"])  # most recently seen first
+    by_track = {track["track_id"]: track for track in tracks}
+    version = state.monitor_identity_version
+    st.caption("Find the person's number on the labelled picture, then choose who it is. You can do this at any time, "
+               "also after a video has finished; the results use the corrected identity.")
+
+    person_col, worker_col = st.columns(2)
+    track_id = person_col.selectbox(
+        "Person",
+        list(by_track),
+        format_func=lambda tid: f"Person {tid} · seen {moment(session, by_track[tid]['first_s'])}–"
+        f"{moment(session, by_track[tid]['last_s'])} · {identity_text(session, links.get(tid, []))}",
+        key=f"identity_person_{session_id}_{version}",
+    )
+    here = {worker_id for zone in db.session_zones(session_id) for worker_id in zone.worker_ids}
+    workers = sorted(db.list_workers(), key=lambda w: (w.id not in here, w.name.lower()))
+    names = {w.id: f"{w.name} ({w.code})" + (" · assigned to these zones" if w.id in here else "") for w in workers}
+    NOT_A_WORKER = -1
+    worker_id = worker_col.selectbox(
+        "Is", [*names, NOT_A_WORKER],
+        format_func=lambda wid: "Not a worker (visitor, contractor...)" if wid == NOT_A_WORKER else names[wid],
+        key=f"identity_worker_{session_id}_{version}",
+        help="Archived workers are not listed. Workers assigned to this session's zones come first.",
+    )
+    scope = st.radio(
+        "For", ["The whole time this person was tracked", "From a moment on (the tracker swapped people)"],
+        horizontal=True, key=f"identity_scope_{session_id}_{version}",
+    )
+    from_s = 0.0
+    if scope.startswith("From"):
+        example = "10:32:05" if session.wall_clock_known else "0:12:31"
+        typed = st.text_input(f"From (as shown on this page, for example {example})", key=f"identity_from_{session_id}_{version}")
+        try:
+            from_s = parse_moment(session, typed) if typed.strip() else None
+        except ValueError as exc:
+            st.error(str(exc))
+            from_s = None
+
+    assign_col, unassign_col, _ = st.columns([1, 1, 2])
+    if assign_col.button("Assign", type="primary", width="stretch", disabled=from_s is None or worker_id is None,
+                         key=f"identity_assign_{session_id}_{version}"):
+        try:
+            db.assign_track(session_id, track_id, None if worker_id == NOT_A_WORKER else worker_id, from_s)
+        except (SessionError, sqlite3.Error) as exc:
+            st.error(str(exc))
+        else:
+            who = "not a worker" if worker_id == NOT_A_WORKER else names[worker_id].split(" · ")[0]
+            notify("success", f"Person {track_id} is {who}" + (f" from {moment(session, from_s)}." if from_s else "."))
+            state.monitor_identity_version = version + 1
+            st.rerun()
+    if unassign_col.button("Unassign", width="stretch", disabled=from_s is None or not links.get(track_id),
+                           key=f"identity_unassign_{session_id}_{version}",
+                           help="Person becomes unidentified again (from the moment above, if chosen). The history is kept."):
+        try:
+            db.unassign_track(session_id, track_id, from_s)
+        except (SessionError, sqlite3.Error) as exc:
+            st.error(str(exc))
+        else:
+            notify("success", f"Person {track_id} is no longer identified" + (f" from {moment(session, from_s)}." if from_s else "."))
+            state.monitor_identity_version = version + 1
+            st.rerun()
+
+    history = [link for link in db.track_links(session_id, include_superseded=True) if link.track_id == track_id]
+    if history:
+        with st.expander(f"Identity history of Person {track_id} ({len(history)})"):
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Identity": link_text(session, link, with_range=False),
+                            "From": moment(session, link.from_s),
+                            "To": moment(session, link.to_s) if link.to_s is not None else "end of track",
+                            "How": link.source,
+                            "Made": local_time(link.created_at),
+                            "State": "current" if link.current else f"replaced {local_time(link.superseded_at)}",
+                        }
+                        for link in history
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+
+
+identity_panel(chosen)

@@ -164,6 +164,7 @@ with right:
 
             with st.expander("Delete this worker"):
                 assigned = zone_names.get(worker.id, [])
+                linked = db.worker_link_sessions(worker.id)
                 st.warning(
                     f"Deleting removes **{worker.name} ({worker.code})** permanently, and it cannot be undone. "
                     + (
@@ -171,7 +172,12 @@ with right:
                         if assigned
                         else "They are not assigned to any zone. "
                     )
-                    + "No other data is removed: there are no identity records yet. "
+                    + (
+                        f"They are identified in {linked} monitoring session(s): those links are removed, and that "
+                        "time counts as an unidentified person again. "
+                        if linked
+                        else "They are not identified in any monitoring session. "
+                    )
                     "To hide a worker but keep their record and assignments, archive them instead."
                 )
                 sure = st.checkbox(f"Yes, delete {worker.name}", key=f"workers_confirm_{version}_{worker.id}")
