@@ -18,12 +18,10 @@ from sentinel.zones.engine import (  # noqa: E402
     EVENT_EXIT,
     EVENT_LOITERING,
     EventEngine,
-    ZoneConfigError,
     ZoneDef,
     hex_to_bgr,
-    parse_polygon_text,
-    point_in_polygon,
 )
+from sentinel.zones.geometry import ZoneConfigError, parse_polygon_text, point_in_polygon  # noqa: E402
 
 ZONE_A = [(0.5, 0.1), (0.9, 0.1), (0.9, 0.9), (0.5, 0.9)]  # right side of a 100x100 frame
 ZONE_B = [(0.05, 0.1), (0.35, 0.1), (0.35, 0.9), (0.05, 0.9)]  # left side

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from sentinel.activity.posture import ActivityMonitor
+from sentinel.activity.monitor import ActivityMonitor
 from sentinel.vision.detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
 from sentinel.zones.engine import EventEngine, SecurityEvent
 from sentinel.vision.tracker import reset_tracking, track_objects

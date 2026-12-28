@@ -4,8 +4,9 @@ Consumes tracked person detections (ByteTrack IDs and boxes from tracker.py) and
 entry/exit and loitering events for ANY number of independently configured zones. It contains
 no detector or tracker: one tracker feeds all zones, so a person keeps the same ID everywhere.
 
-A visit record is kept for EVERY zone (see zone_analytics.py). Security events are raised only
-for the zone types in config.ALERT_ZONE_TYPES.
+Who is inside which zone, and the visit record of EVERY zone, are kept by zones/presence.py;
+polygon maths is in zones/geometry.py. This module turns presence changes into events (raised
+only for the zone types in config.ALERT_ZONE_TYPES), takes snapshots and draws the zones.
 
 All timing uses VIDEO timestamps passed in by the caller (frame_index / fps), never the
 wall-clock processing time. No Streamlit imports.
@@ -13,10 +14,9 @@ wall-clock processing time. No Streamlit imports.
 
 from __future__ import annotations
 
-import math
 import re
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +24,25 @@ import cv2
 import numpy as np
 
 from sentinel import config
+from sentinel.zones.geometry import (  # re-exported: older imports from this module keep working
+    ZoneConfigError,
+    bottom_center,
+    parse_polygon_text,
+    point_in_polygon,
+    polygon_to_pixels,
+    polygon_to_text,
+    validate_polygon,
+)
+from sentinel.zones.presence import (  # END_* and ZoneVisitRecord are re-exported for older imports
+    END_LEFT,
+    END_LOST,
+    END_RUN,
+    ENTERED,
+    LEFT,
+    LOST,
+    ZonePresence,
+    ZoneVisitRecord,
+)
 
 EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
 EVENT_EXIT = "RESTRICTED_AREA_EXIT"
@@ -35,22 +54,13 @@ EVENT_UNATTENDED = "WORKSTATION_UNATTENDED"
 EVENT_UNDERSTAFFED = "WORKSTATION_UNDERSTAFFED"
 NO_PERSON = 0  # track_id of events that are not about a person (ByteTrack IDs start at 1)
 
-# Why a visit ended.
-END_LEFT = "left"  # the person was seen leaving
-END_LOST = "track_lost"  # the track disappeared while inside
-END_RUN = "run_ended"  # still inside when the video or the run ended
-
 ZONE_COLOR_BGR = (0, 200, 255)  # default amber (#FFC800)
 
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
-class ZoneConfigError(ValueError):
-    """Raised when a zone polygon, colour or event setting is invalid."""
-
-
 # --------------------------------------------------------------------------------------
-# Formatting and polygon helpers
+# Formatting and drawing helpers (polygon geometry is in zones/geometry.py)
 # --------------------------------------------------------------------------------------
 def format_timestamp(seconds: float) -> str:
     """Format video seconds as MM:SS.t (or HH:MM:SS.t for videos over an hour)."""
@@ -79,104 +89,6 @@ def hex_to_bgr(color_hex: str) -> tuple[int, int, int]:
         raise ZoneConfigError(f"Invalid colour '{color_hex}'. Use a hex value like #FFC800.")
     red, green, blue = (int(color_hex[i : i + 2], 16) for i in (1, 3, 5))
     return (blue, green, red)
-
-
-def polygon_to_text(points: list[tuple[float, float]]) -> str:
-    return "\n".join(f"{x:.3f}, {y:.3f}" for x, y in points)
-
-
-def validate_polygon(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Check a normalized polygon and return it as a list of (x, y) float tuples."""
-    if points is None or len(points) < 3:
-        raise ZoneConfigError("The zone polygon needs at least 3 points.")
-    cleaned: list[tuple[float, float]] = []
-    for x, y in points:
-        x, y = float(x), float(y)
-        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-            raise ZoneConfigError(
-                f"Polygon coordinates must be between 0 and 1 (got x={x}, y={y})."
-            )
-        cleaned.append((x, y))
-
-    area = 0.0  # shoelace formula
-    for i in range(len(cleaned)):
-        x1, y1 = cleaned[i]
-        x2, y2 = cleaned[(i + 1) % len(cleaned)]
-        area += x1 * y2 - x2 * y1
-    if abs(area) / 2.0 < 1e-4:
-        raise ZoneConfigError("The zone polygon has (almost) no area. Check the points.")
-    return cleaned
-
-
-def parse_polygon_text(text: str) -> list[tuple[float, float]]:
-    """Parse lines of 'x, y' (normalized 0-1) into a validated polygon.
-
-    Blank lines and lines starting with '#' are ignored.
-    """
-    points: list[tuple[float, float]] = []
-    for line_no, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = [p for p in re.split(r"[,\s;]+", line) if p]
-        if len(parts) != 2:
-            raise ZoneConfigError(f"Line {line_no}: expected 'x, y' but found '{line}'.")
-        try:
-            x, y = float(parts[0]), float(parts[1])
-        except ValueError:
-            raise ZoneConfigError(f"Line {line_no}: '{line}' contains a non-numeric value.") from None
-        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
-            raise ZoneConfigError(
-                f"Line {line_no}: x and y must be between 0 and 1 (got {x}, {y})."
-            )
-        points.append((x, y))
-    return validate_polygon(points)
-
-
-def polygon_to_pixels(polygon_norm: list[tuple[float, float]], width: int, height: int) -> np.ndarray:
-    """Convert a normalized polygon to integer pixel coordinates (N x 2, int32)."""
-    sx, sy = max(width - 1, 1), max(height - 1, 1)
-    return np.array(
-        [[int(round(x * sx)), int(round(y * sy))] for x, y in polygon_norm], dtype=np.int32
-    )
-
-
-def bottom_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
-    """Ground-contact estimate for a person: bottom-center of the bounding box."""
-    x1, y1, x2, y2 = bbox
-    return ((x1 + x2) / 2.0, float(y2))
-
-
-def _distance_to_segment(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
-    dx, dy = x2 - x1, y2 - y1
-    length_sq = dx * dx + dy * dy
-    if length_sq == 0:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-
-
-def point_in_polygon(
-    point: tuple[float, float],
-    polygon: list[tuple[float, float]],
-    edge_tolerance: float = 1.0,
-) -> bool:
-    """Ray-casting point-in-polygon test. Points on (or within edge_tolerance pixels of)
-    an edge count as inside."""
-    x, y = point
-    inside = False
-    j = len(polygon) - 1
-    for i in range(len(polygon)):
-        xi, yi = polygon[i]
-        xj, yj = polygon[j]
-        if _distance_to_segment(x, y, xi, yi, xj, yj) <= edge_tolerance:
-            return True
-        if (yi > y) != (yj > y):
-            x_cross = (xj - xi) * (y - yi) / (yj - yi) + xi
-            if x < x_cross:
-                inside = not inside
-        j = i
-    return inside
 
 
 def draw_zone_overlay(
@@ -313,53 +225,6 @@ class SecurityEvent:
         }
 
 
-@dataclass
-class ZoneVisitRecord:
-    """One confirmed stay of one person in one zone. exit_s is None while it is in progress."""
-
-    visit_no: int
-    track_id: int
-    zone_id: str
-    zone_name: str
-    zone_type: str
-    entry_s: float
-    exit_s: float | None = None
-    end_reason: str | None = None
-    # Used to recognise a person who was lost and comes back under a new track ID.
-    appeared_inside: bool = False  # first seen inside, not seen walking in
-    first_box: tuple[int, int, int, int] | None = None
-    last_box: tuple[int, int, int, int] | None = None
-
-    @property
-    def still_inside(self) -> bool:
-        return self.exit_s is None or self.end_reason == END_RUN
-
-    def duration_s(self, now_s: float) -> float:
-        return max(0.0, (now_s if self.exit_s is None else self.exit_s) - self.entry_s)
-
-
-@dataclass
-class _ZoneVisit:
-    """State of ONE person with respect to ONE zone."""
-
-    candidate: bool  # latest observed side: True = inside the zone
-    candidate_since: float  # video time when the candidate side was first observed
-    candidate_count: int = 0  # consecutive processed frames on the candidate side
-    inside: bool = False  # CONFIRMED state (changes only after TRANSITION_FRAMES frames)
-    seen_outside: bool = False
-    entry_time: float | None = None
-    loiter_fired: bool = False
-    record: ZoneVisitRecord | None = None  # the visit in progress
-
-
-@dataclass
-class _TrackState:
-    """One tracked person (one ByteTrack ID), with an independent visit state per zone."""
-
-    last_seen: float
-    zones: dict[str, _ZoneVisit] = field(default_factory=dict)
-
-
 # --------------------------------------------------------------------------------------
 # Engine
 # --------------------------------------------------------------------------------------
@@ -434,26 +299,28 @@ class EventEngine:
     def reset(self) -> None:
         """Forget all tracks and events (a new snapshot folder is used for the next run)."""
         self.events: list[SecurityEvent] = []
-        self.visits: list[ZoneVisitRecord] = []  # every zone, in order of confirmation
-        self._tracks: dict[int, _TrackState] = {}
+        self.presence = ZonePresence(self.zones, self.transition_frames, self.lost_timeout_s)
+        self._loitered: set[int] = set()  # visit numbers that already raised LOITERING
         self._counts: dict[str, dict[str, int]] = {
             zone.zone_id: {event_type: 0 for event_type in EVENT_TYPES} for zone in self.zones
         }
         self._event_counter = 0
         self._geometry_size: tuple[int, int] | None = None
-        self._geom: dict[str, tuple[list[tuple[float, float]], np.ndarray]] = {}
+        self._pixels: dict[str, np.ndarray] = {}
         self.snapshot_errors = 0
         self.last_error = ""
         # Wall-clock time is used ONLY to name the snapshot folder, never for event logic.
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._run_dir = self.snapshot_dir / f"run_{stamp}_{uuid.uuid4().hex[:4]}"
 
+    @property
+    def visits(self) -> list[ZoneVisitRecord]:
+        """Every confirmed visit of every zone, in order of confirmation (kept by ZonePresence)."""
+        return self.presence.visits
+
     def finalize(self, timestamp_s: float) -> None:
         """Close the visits still in progress when a run ends. Raises no events."""
-        for record in self.visits:
-            if record.exit_s is None:
-                record.exit_s = max(record.entry_s, float(timestamp_s))
-                record.end_reason = END_RUN
+        self.presence.finalize(timestamp_s)
 
     # ---------- queries ----------
     def counts(self, zone_id: str | None = None) -> dict[str, int]:
@@ -468,14 +335,7 @@ class EventEngine:
 
     def occupants_by_zone(self, timestamp_s: float) -> dict[str, list[tuple[int, float]]]:
         """zone_id -> [(track_id, seconds inside so far)] for everyone confirmed inside."""
-        result: dict[str, list[tuple[int, float]]] = {zone.zone_id: [] for zone in self.zones}
-        for track_id, track in self._tracks.items():
-            for zone_id, visit in track.zones.items():
-                if zone_id in result and visit.inside and visit.entry_time is not None:
-                    result[zone_id].append((track_id, max(0.0, timestamp_s - visit.entry_time)))
-        for items in result.values():
-            items.sort()
-        return result
+        return self.presence.occupants_by_zone(timestamp_s)
 
     def zone_status(self, timestamp_s: float) -> list[dict]:
         """One summary dict per zone (for dashboards): occupants and event counts."""
@@ -510,16 +370,12 @@ class EventEngine:
         'N inside' label; both reflect the state after the previous processed frame."""
         height, width = frame_bgr.shape[:2]
         self._ensure_geometry(width, height)
-        inside_counts = {zone.zone_id: 0 for zone in self.zones}
-        for track in self._tracks.values():
-            for zone_id, visit in track.zones.items():
-                if visit.inside and zone_id in inside_counts:
-                    inside_counts[zone_id] += 1
+        inside_counts = self.presence.inside_counts()
         for zone in self.zones:
             count = inside_counts[zone.zone_id]
             draw_zone_overlay(
                 frame_bgr,
-                self._geom[zone.zone_id][1],
+                self._pixels[zone.zone_id],
                 zone.name,
                 zone.color_bgr,
                 count,
@@ -546,59 +402,64 @@ class EventEngine:
             return new_events
 
         height, width = frame_bgr.shape[:2]
-        self._ensure_geometry(width, height)
         t = float(timestamp_s)
-        seen: set[int] = set()
-
-        for det in detections or []:
-            if det.get("label") != "PERSON" or det.get("track_id") is None:
-                continue  # only people with a confirmed ByteTrack ID are evaluated
-            track_id = int(det["track_id"])
-            if track_id in seen:
+        # Steps come in processing order, so events keep the order (and IDs) of a single pass.
+        for step in self.presence.update(detections, t, width, height):
+            zone, track_id = step.zone, step.track_id
+            if not zone.raises_alerts:
                 continue
-            seen.add(track_id)
-
-            foot = bottom_center(det["bbox"])
-            track = self._tracks.get(track_id)
-            if track is None:
-                track = _TrackState(last_seen=t)
-                self._tracks[track_id] = track
-            track.last_seen = t
-
-            # The SAME track ID is checked against EVERY zone, each with its own state.
-            for zone in self.zones:
-                new_events.extend(self._update_zone_visit(zone, track, track_id, foot, t, frame_bgr))
-                record = track.zones[zone.zone_id].record
-                if record is not None:
-                    record.first_box = record.first_box or det["bbox"]
-                    record.last_box = det["bbox"]
-
-        # IDs that were not seen in this frame (no people, or the track disappeared).
-        for track_id in [tid for tid in self._tracks if tid not in seen]:
-            track = self._tracks[track_id]
-            if t - track.last_seen < self.lost_timeout_s:
-                continue  # short gap: keep the visits going
-            for zone in self.zones:
-                visit = track.zones.get(zone.zone_id)
-                if visit is not None and visit.inside and visit.entry_time is not None:
-                    self._close_visit(visit, track.last_seen, END_LOST)
-                    if not zone.raises_alerts:
-                        continue
-                    dwell = track.last_seen - visit.entry_time
-                    new_events.append(
-                        self._make_event(
-                            EVENT_EXIT,
-                            track_id,
-                            zone,
-                            track.last_seen,
-                            f"Track ID {track_id} was lost while inside '{zone.name}' (last seen at "
-                            f"{format_timestamp(track.last_seen)}). The exit itself was not observed. "
-                            f"Time inside before the track was lost: {dwell:.1f} s.",
-                            None,  # the person is no longer in the frame, so no snapshot
-                        )
+            if step.change == ENTERED:
+                how = "entered" if step.seen_outside else "was first observed inside"
+                new_events.append(
+                    self._make_event(
+                        EVENT_ENTRY, track_id, zone, step.at_s,
+                        f"Person ID {track_id} {how} '{zone.name}'.", frame_bgr,
                     )
-            del self._tracks[track_id]
+                )
+            elif step.change == LEFT:
+                new_events.append(
+                    self._make_event(
+                        EVENT_EXIT, track_id, zone, step.at_s,
+                        f"Person ID {track_id} left '{zone.name}' after {step.dwell_s:.1f} s inside.", frame_bgr,
+                    )
+                )
+            elif step.change == LOST:
+                new_events.append(
+                    self._make_event(
+                        EVENT_EXIT,
+                        track_id,
+                        zone,
+                        step.at_s,
+                        f"Track ID {track_id} was lost while inside '{zone.name}' (last seen at "
+                        f"{format_timestamp(step.at_s)}). The exit itself was not observed. "
+                        f"Time inside before the track was lost: {step.dwell_s:.1f} s.",
+                        None,  # the person is no longer in the frame, so no snapshot
+                    )
+                )
+                continue  # a lost track raises no loitering event
 
+            # Loitering: continuous time inside since the confirmed entry (one event per visit),
+            # measured against THIS zone's own threshold.
+            if (
+                step.inside
+                and step.entry_s is not None
+                and step.record is not None
+                and step.record.visit_no not in self._loitered
+                and (t - step.entry_s) >= zone.loiter_threshold_s
+            ):
+                self._loitered.add(step.record.visit_no)
+                new_events.append(
+                    self._make_event(
+                        EVENT_LOITERING,
+                        track_id,
+                        zone,
+                        t,
+                        f"Person ID {track_id} has stayed in '{zone.name}' for {t - step.entry_s:.1f} s "
+                        f"(threshold {zone.loiter_threshold_s:g} s, entered at "
+                        f"{format_timestamp(step.entry_s)}).",
+                        frame_bgr,
+                    )
+                )
         return new_events
 
     def raise_event(
@@ -614,124 +475,11 @@ class EventEngine:
         return self._make_event(event_type, track_id, zone, timestamp_s, description, frame_bgr)
 
     # ---------- internals ----------
-    def _open_visit(self, visit: _ZoneVisit, zone: ZoneDef, track_id: int) -> None:
-        visit.record = ZoneVisitRecord(
-            visit_no=len(self.visits) + 1,
-            track_id=track_id,
-            zone_id=zone.zone_id,
-            zone_name=zone.name,
-            zone_type=zone.zone_type,
-            entry_s=visit.entry_time,
-            appeared_inside=not visit.seen_outside,
-        )
-        self.visits.append(visit.record)
-
-    @staticmethod
-    def _close_visit(visit: _ZoneVisit, exit_s: float, reason: str) -> None:
-        if visit.record is not None:
-            visit.record.exit_s = exit_s
-            visit.record.end_reason = reason
-            visit.record = None
-
-    def _update_zone_visit(
-        self,
-        zone: ZoneDef,
-        track: _TrackState,
-        track_id: int,
-        foot: tuple[float, float],
-        t: float,
-        frame_bgr: np.ndarray,
-    ) -> list[SecurityEvent]:
-        """Advance one person's state for one zone and return any events it raises."""
-        events: list[SecurityEvent] = []
-        inside_now = point_in_polygon(foot, self._geom[zone.zone_id][0])
-
-        visit = track.zones.get(zone.zone_id)
-        if visit is None:
-            visit = _ZoneVisit(candidate=inside_now, candidate_since=t)
-            track.zones[zone.zone_id] = visit
-        if not inside_now:
-            visit.seen_outside = True
-
-        # Debounce: a side must persist for transition_frames processed frames.
-        if inside_now == visit.candidate:
-            visit.candidate_count += 1
-        else:
-            visit.candidate = inside_now
-            visit.candidate_since = t
-            visit.candidate_count = 1
-
-        if visit.candidate != visit.inside and visit.candidate_count >= self.transition_frames:
-            if visit.candidate:  # outside -> inside
-                visit.inside = True
-                visit.entry_time = visit.candidate_since
-                visit.loiter_fired = False
-                self._open_visit(visit, zone, track_id)
-                if zone.raises_alerts:
-                    how = "entered" if visit.seen_outside else "was first observed inside"
-                    events.append(
-                        self._make_event(
-                            EVENT_ENTRY,
-                            track_id,
-                            zone,
-                            visit.candidate_since,
-                            f"Person ID {track_id} {how} '{zone.name}'.",
-                            frame_bgr,
-                        )
-                    )
-            else:  # inside -> outside
-                dwell = visit.candidate_since - visit.entry_time
-                visit.inside = False
-                visit.entry_time = None
-                visit.loiter_fired = False  # the loitering timer restarts on the next entry
-                self._close_visit(visit, visit.candidate_since, END_LEFT)
-                if zone.raises_alerts:
-                    events.append(
-                        self._make_event(
-                            EVENT_EXIT,
-                            track_id,
-                            zone,
-                            visit.candidate_since,
-                            f"Person ID {track_id} left '{zone.name}' after {dwell:.1f} s inside.",
-                            frame_bgr,
-                        )
-                    )
-
-        # Loitering: continuous time inside since the confirmed entry (one event per visit),
-        # measured against THIS zone's own threshold.
-        if (
-            zone.raises_alerts
-            and visit.inside
-            and not visit.loiter_fired
-            and visit.entry_time is not None
-            and (t - visit.entry_time) >= zone.loiter_threshold_s
-        ):
-            visit.loiter_fired = True
-            events.append(
-                self._make_event(
-                    EVENT_LOITERING,
-                    track_id,
-                    zone,
-                    t,
-                    f"Person ID {track_id} has stayed in '{zone.name}' for {t - visit.entry_time:.1f} s "
-                    f"(threshold {zone.loiter_threshold_s:g} s, entered at "
-                    f"{format_timestamp(visit.entry_time)}).",
-                    frame_bgr,
-                )
-            )
-        return events
-
     def _ensure_geometry(self, width: int, height: int) -> None:
+        """Pixel corners of every zone for drawing (presence keeps its own float corners)."""
         if self._geometry_size == (width, height):
             return
-        sx, sy = max(width - 1, 1), max(height - 1, 1)
-        self._geom = {
-            zone.zone_id: (
-                [(x * sx, y * sy) for x, y in zone.polygon_norm],
-                polygon_to_pixels(zone.polygon_norm, width, height),
-            )
-            for zone in self.zones
-        }
+        self._pixels = {zone.zone_id: polygon_to_pixels(zone.polygon_norm, width, height) for zone in self.zones}
         self._geometry_size = (width, height)
 
     def _make_event(

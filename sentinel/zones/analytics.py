@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sentinel.zones.engine import END_RUN, ZoneDef, ZoneVisitRecord
+from sentinel.zones.engine import ZoneDef
+from sentinel.zones.presence import END_RUN, ZoneVisitRecord
 
 
 @dataclass(frozen=True)

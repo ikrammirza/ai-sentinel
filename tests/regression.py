@@ -34,7 +34,7 @@ import numpy as np  # noqa: E402
 
 # ---- project imports (the only part to adjust when modules move) ----
 from sentinel import config  # noqa: E402
-from sentinel.activity.posture import ActivityMonitor, summarize_people, summarize_zone_activity  # noqa: E402
+from sentinel.activity.monitor import ActivityMonitor, summarize_people, summarize_zone_activity  # noqa: E402
 from sentinel.vision.detector import MODEL_NAME, POSE_MODEL_NAME, load_model  # noqa: E402
 from sentinel.zones.engine import EventEngine, ZoneDef  # noqa: E402
 from sentinel.monitoring.pipeline import process_video  # noqa: E402

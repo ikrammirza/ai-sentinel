@@ -30,16 +30,8 @@ except ImportError:  # optional: the text-based polygon editor still works witho
     HAS_CLICK_CANVAS = False
 
 from sentinel import config
-from sentinel.activity.posture import (
-    ACTIVITIES,
-    SITTING,
-    STANDING,
-    UNKNOWN,
-    WALKING,
-    ActivityMonitor,
-    summarize_people,
-    summarize_zone_activity,
-)
+from sentinel.activity.monitor import ActivityMonitor, summarize_people, summarize_zone_activity
+from sentinel.activity.posture import ACTIVITIES, SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.storage.database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
 from sentinel.vision.detector import (
     DEFAULT_CONFIDENCE,
@@ -50,10 +42,8 @@ from sentinel.vision.detector import (
     load_model,
     summarize_detections,
 )
+from sentinel.zones.presence import END_LEFT, END_LOST, END_RUN
 from sentinel.zones.engine import (
-    END_LEFT,
-    END_LOST,
-    END_RUN,
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_INACTIVITY,
@@ -61,11 +51,13 @@ from sentinel.zones.engine import (
     EVENT_UNATTENDED,
     EVENT_UNDERSTAFFED,
     EventEngine,
-    ZoneConfigError,
     ZoneDef,
     draw_zone_overlay,
     format_timestamp,
     hex_to_bgr,
+)
+from sentinel.zones.geometry import (
+    ZoneConfigError,
     parse_polygon_text,
     polygon_to_pixels,
     polygon_to_text,

@@ -22,11 +22,12 @@ import cv2
 import numpy as np
 
 from sentinel import config
-from sentinel.activity.posture import ActivityMonitor
+from sentinel.activity.monitor import ActivityMonitor
 from sentinel.vision.cameras import ONLINE, Camera, CameraStream
 from sentinel.storage.database import LIVE_RUN_NAME, RUN_RUNNING, RUN_STOPPED, Database
 from sentinel.vision.detector import POSE_MODEL_NAME, load_model
-from sentinel.zones.engine import EventEngine, ZoneConfigError, ZoneDef
+from sentinel.zones.engine import EventEngine, ZoneDef
+from sentinel.zones.geometry import ZoneConfigError
 from sentinel.monitoring.pipeline import process_frame
 from sentinel.vision.tracker import reset_tracking
 from sentinel.workforce import Schedule, Shift, StationMonitor

@@ -20,9 +20,10 @@ from datetime import datetime, time, timedelta
 import numpy as np
 
 from sentinel import config
-from sentinel.activity.posture import HIDDEN, STILL, ActivityMonitor, MotionPeriod
+from sentinel.intervals import Interval, overlap, subtract, total_seconds
+from sentinel.activity.monitor import ActivityMonitor
+from sentinel.activity.motion import HIDDEN, MotionPeriod, still_runs
 from sentinel.zones.engine import (
-    END_LOST,
     EVENT_INACTIVITY,
     EVENT_UNATTENDED,
     EVENT_UNDERSTAFFED,
@@ -30,9 +31,9 @@ from sentinel.zones.engine import (
     EventEngine,
     SecurityEvent,
     ZoneDef,
-    ZoneVisitRecord,
     format_timestamp,
 )
+from sentinel.zones.presence import END_LOST, ZoneVisitRecord
 
 ACTIVE = "active"
 IDLE = "idle"
@@ -42,7 +43,6 @@ WORK = "work"
 BREAK = "break"
 OFF = "off"  # outside every shift
 
-Interval = tuple[float, float]
 
 
 # --------------------------------------------------------------------------------------
@@ -186,29 +186,8 @@ def join_visits(visits: list[ZoneVisitRecord]) -> list[Presence]:
 
 
 # --------------------------------------------------------------------------------------
-# Interval helpers
+# Headcount
 # --------------------------------------------------------------------------------------
-def _overlap(a: list[Interval], b: list[Interval]) -> list[Interval]:
-    return [
-        (max(s1, s2), min(e1, e2)) for s1, e1 in a for s2, e2 in b if min(e1, e2) > max(s1, s2)
-    ]
-
-
-def _subtract(base: Interval, holes: list[Interval]) -> list[Interval]:
-    result, position = [], base[0]
-    for start, end in sorted(_overlap([base], holes)):
-        if start > position:
-            result.append((position, start))
-        position = max(position, end)
-    if base[1] > position:
-        result.append((position, base[1]))
-    return result
-
-
-def _seconds(intervals: list[Interval]) -> float:
-    return sum(end - start for start, end in intervals)
-
-
 def _headcount(presences: list[Presence], now_s: float) -> list[tuple[float, float, int]]:
     """(start, end, people inside) pieces that cover 0..now_s."""
     changes: dict[float, int] = {0.0: 0, now_s: 0}
@@ -227,23 +206,6 @@ def _headcount(presences: list[Presence], now_s: float) -> list[tuple[float, flo
 # --------------------------------------------------------------------------------------
 # Work status
 # --------------------------------------------------------------------------------------
-def still_runs(motion: list[MotionPeriod]) -> list[Interval]:
-    """Periods without movement. Short gaps (hands hidden, new track ID) do not end a run;
-    confirmed movement does."""
-    runs: list[list[float]] = []
-    open_run = False
-    for period in sorted(motion, key=lambda p: p.start_s):
-        if period.state == STILL:
-            if open_run and period.start_s - runs[-1][1] <= config.REJOIN_GAP_S:
-                runs[-1][1] = max(runs[-1][1], period.end_s)
-            else:
-                runs.append([period.start_s, period.end_s])
-            open_run = True
-        elif period.state != HIDDEN:
-            open_run = False
-    return [(start, end) for start, end in runs]
-
-
 def split_presence(
     zone: ZoneDef, presence: Presence, motion: list[MotionPeriod], now_s: float
 ) -> dict[str, list[Interval]]:
@@ -256,14 +218,14 @@ def split_presence(
     stay = (presence.entry_s, now_s if presence.exit_s is None else presence.exit_s)
     idle: list[Interval] = []
     if zone.work_type != "computer" and zone.inactive_limit_s > 0:
-        runs = _overlap([stay], still_runs(motion))
+        runs = overlap([stay], still_runs(motion))
         idle = [run for run in runs if run[1] - run[0] >= zone.inactive_limit_s]
-    rest = _subtract(stay, idle)
+    rest = subtract(stay, idle)
     if zone.work_type != "tools":
         return {ACTIVE: rest, IDLE: idle, UNCLEAR: []}
     judged = [(p.start_s, p.end_s) for p in motion if p.state != HIDDEN]
-    unclear = [piece for part in rest for piece in _subtract(part, judged)]
-    active = [piece for part in rest for piece in _subtract(part, unclear)]
+    unclear = [piece for part in rest for piece in subtract(part, judged)]
+    active = [piece for part in rest for piece in subtract(part, unclear)]
     return {ACTIVE: active, IDLE: idle, UNCLEAR: unclear}
 
 
@@ -361,17 +323,17 @@ class StationMonitor:
             parts = split_presence(
                 zone, presence, [p for tid in presence.track_ids for p in motion.get(tid, [])], now_s
             )
-            row.active_s += _seconds(_overlap(parts[ACTIVE], work))
-            row.idle_s += _seconds(_overlap(parts[IDLE], work))
-            row.unclear_s += _seconds(_overlap(parts[UNCLEAR], work))
+            row.active_s += total_seconds(overlap(parts[ACTIVE], work))
+            row.idle_s += total_seconds(overlap(parts[IDLE], work))
+            row.unclear_s += total_seconds(overlap(parts[UNCLEAR], work))
             if presence.still_inside:
                 row.present += 1
                 latest = max(parts, key=lambda name: max((end for _, end in parts[name]), default=-1.0))
                 setattr(row, latest, getattr(row, latest) + 1)
         for start, end, count in _headcount(presences, now_s):
-            row.away_s += max(0, zone.crew_size - count) * _seconds(_overlap([(start, end)], work))
-        row.expected_s = _seconds(work) * zone.crew_size
-        row.break_s = _seconds(breaks) * zone.crew_size
+            row.away_s += max(0, zone.crew_size - count) * total_seconds(overlap([(start, end)], work))
+        row.expected_s = total_seconds(work) * zone.crew_size
+        row.break_s = total_seconds(breaks) * zone.crew_size
 
     def status(self, now_s: float) -> list[StationStatus]:
         presences, motion = self._collect(now_s)
