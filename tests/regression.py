@@ -1,13 +1,13 @@
 """Regression check for the analysis pipeline.
 
-Runs sample videos through detection, tracking, zones, activity and station logic without the web
+Runs sample videos through detection, tracking, zones and activity logic without the web
 app, and compares the results with a stored baseline. Every refactoring step must reproduce the
 baseline, except for sections that the step is meant to change.
 
 Usage (from the project folder, with the virtual environment):
     python tests/regression.py record            store the current results as the baseline
     python tests/regression.py check             compare with the baseline; exit code 1 on differences
-    python tests/regression.py check --skip events,stations
+    python tests/regression.py check --skip events,snapshots
                                                  ignore sections a step is expected to change
     python tests/regression.py check --case factory_pose
                                                  run one case only
@@ -39,14 +39,14 @@ from sentinel.vision.detector import MODEL_NAME, POSE_MODEL_NAME, load_model  # 
 from sentinel.zones.engine import EventEngine, ZoneDef  # noqa: E402
 from sentinel.monitoring.pipeline import process_video  # noqa: E402
 from sentinel.vision.video import get_video_metadata  # noqa: E402
-from sentinel.workforce import Schedule, StationMonitor, join_visits  # noqa: E402
+from sentinel.workforce import join_visits  # noqa: E402
 from sentinel.zones.analytics import summarize_zones  # noqa: E402
 
 BASELINE_DIR = ROOT / "tests" / "baseline"
 VIDEOS = ROOT / "videos"
 
 # Zones that make every code path run on the sample videos: they overlap, and they cover a
-# workstation (station rules), a restricted area (entry, exit, loitering) and a walkway.
+# workstation, a restricted area (entry, exit, loitering) and a walkway.
 ZONES = [
     {
         "name": "Bench",
@@ -92,7 +92,7 @@ CASES = {
 CONFIDENCE = 0.35
 IMGSZ = 640
 
-SECTIONS = ("frames", "visits", "events", "snapshots", "activity", "stations", "summaries")
+SECTIONS = ("frames", "visits", "events", "snapshots", "activity", "summaries")
 
 
 def _r(value, digits: int = 4):
@@ -121,12 +121,11 @@ def run_case(name: str, spec: dict, models: dict) -> dict:
     with tempfile.TemporaryDirectory() as snapshot_dir:
         engine = EventEngine(zones, config.TRANSITION_FRAMES, config.LOST_TRACK_TIMEOUT_S, snapshot_dir)
         monitor = ActivityMonitor() if spec["model"] == "pose" else None
-        stations = StationMonitor(engine, monitor, Schedule())
         frames = []
         started = time.perf_counter()
         last_t = 0.0
         results = process_video(
-            video, model, engine, fps, CONFIDENCE, IMGSZ, False, spec["frame_step"], monitor, stations
+            video, model, engine, fps, CONFIDENCE, IMGSZ, False, spec["frame_step"], monitor
         )
         with closing(results):
             for result in results:
@@ -178,22 +177,6 @@ def run_case(name: str, spec: dict, models: dict) -> dict:
                 ],
                 "motion": [[m.track_id, m.state, m.start_s, m.end_s] for m in (monitor.motion if monitor else [])],
             },
-            "stations": [
-                {
-                    "zone": s.zone.name,
-                    "period": s.period,
-                    "present": s.present,
-                    "active": s.active,
-                    "idle": s.idle,
-                    "unclear": s.unclear,
-                    "active_s": s.active_s,
-                    "idle_s": s.idle_s,
-                    "unclear_s": s.unclear_s,
-                    "away_s": s.away_s,
-                    "expected_s": s.expected_s,
-                }
-                for s in stations.status(last_t)
-            ],
             "summaries": {
                 "zones": summarize_zones(engine.zones, engine.visits, last_t),
                 "presences": [

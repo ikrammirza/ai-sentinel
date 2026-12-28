@@ -1,4 +1,4 @@
-"""AI Sentinel: workers, shifts and station crews."""
+"""AI Sentinel: workers and shifts."""
 
 from __future__ import annotations
 
@@ -39,17 +39,6 @@ def saved(message: str) -> None:
     st.rerun()
 
 
-def crew_changed(shift_id: int, camera: str, zone: str, key: str) -> None:
-    """Runs only when the user edits a crew, so outdated widgets never overwrite the database."""
-    try:
-        db.save_crew(shift_id, camera, zone, st.session_state[key])
-    except sqlite3.Error as exc:
-        st.session_state.setup_error = f"Could not save the crew: {exc}"
-        return
-    st.session_state.setup_notice = f"Saved the crew of {zone}."
-    st.session_state.setup_version = st.session_state.get("setup_version", 0) + 1
-
-
 def text(value) -> str:
     return "" if value is None or pd.isna(value) else str(value).strip()
 
@@ -65,7 +54,7 @@ def duplicates(names: list[str]) -> bool:
 version = st.session_state.get("setup_version", 0)  # new widget keys discard saved edits
 workers = db.load_workers()
 shifts = db.load_shifts()
-workers_tab, shifts_tab, crews_tab = st.tabs(["Workers", "Shifts", "Station crews"])
+workers_tab, shifts_tab = st.tabs(["Workers", "Shifts"])
 
 # ---------- Workers ----------
 with workers_tab:
@@ -184,53 +173,3 @@ with shifts_tab:
             st.error(str(exc))
         else:
             saved(f"Saved {len(new_shifts)} shifts.")
-
-# ---------- Crews ----------
-with crews_tab:
-    stations = [
-        (camera, zone)
-        for camera in db.cameras_with_zones()
-        for zone in db.load_zones(camera)
-        if zone["type"] == "workstation"
-    ]
-    if not workers or not shifts or not stations:
-        st.info(
-            "To assign crews, first add workers, add a shift, and save at least one workstation zone for a "
-            "camera on the main page."
-        )
-    else:
-        shift = st.selectbox("Shift", shifts, format_func=lambda s: f"{s.name} ({s.start:%H:%M} to {s.end:%H:%M})")
-        names = {worker["id"]: worker["name"] for worker in workers}
-        assigned = db.load_assignments(shift.shift_id)
-        st.caption("Each worker has one station per shift. Assigning someone to a second station moves them there.")
-
-        for camera, zone in stations:
-            key = f"crew_{version}_{shift.shift_id}_{camera}_{zone['name']}"
-            current = [
-                a["worker_id"]
-                for a in assigned
-                if a["camera"].lower() == camera.lower() and a["zone"].lower() == zone["name"].lower()
-            ]
-            chosen = st.multiselect(
-                f"{camera}: {zone['name']} ({zone['crew_size']} expected)",
-                options=list(names),
-                default=current,
-                format_func=names.get,
-                key=key,
-                on_change=crew_changed,
-                args=(shift.shift_id, camera, zone["name"], key),
-            )
-            if chosen and len(chosen) != zone["crew_size"]:
-                st.caption(f"{len(chosen)} assigned, but the zone expects {zone['crew_size']}.")
-
-        placed = {(camera.lower(), zone["name"].lower()) for camera, zone in stations}
-        lost = [a for a in assigned if (a["camera"].lower(), a["zone"].lower()) not in placed]
-        if lost:
-            st.warning(
-                "These workers are assigned to a station that no longer exists (renamed or deleted): "
-                + ", ".join(f"{a['worker']} ({a['zone']})" for a in lost)
-                + ". Assign them again."
-            )
-        free = [name for worker_id, name in names.items() if worker_id not in {a["worker_id"] for a in assigned}]
-        if free:
-            st.caption("Not assigned in this shift: " + ", ".join(free))

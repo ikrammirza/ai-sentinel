@@ -1,11 +1,9 @@
-"""Station crews, shifts and work status for AI Sentinel.
+"""Shifts, joined visits and work-type rules for AI Sentinel.
 
-Turns zone visits (event_engine) and body movement (activity) into the status of each
-workstation: how many of the expected workers are present, active, possibly idle or away.
-
-Cameras cannot tell who somebody is, so results belong to the STATION and its crew. They only
-belong to one named worker when a single worker is expected there. "Active" means presence and
-movement that fit the type of work; it is not a measure of productivity.
+join_visits() joins a visit whose track was lost with the visit that continues it. split_presence()
+splits a stay into active, idle and unclear periods by type of work; it is kept as the reference for
+later engagement rules and is not connected to the app. "Active" means presence and movement that
+fit the type of work; it is not a measure of productivity.
 
 All times are VIDEO seconds. A Schedule links them to clock time. No Streamlit imports.
 """
@@ -17,22 +15,10 @@ from dataclasses import dataclass, field
 from datetime import date as date_type
 from datetime import datetime, time, timedelta
 
-import numpy as np
-
 from sentinel import config
-from sentinel.intervals import Interval, overlap, subtract, total_seconds
-from sentinel.activity.monitor import ActivityMonitor
+from sentinel.intervals import Interval, overlap, subtract
 from sentinel.activity.motion import HIDDEN, MotionPeriod, still_runs
-from sentinel.zones.engine import (
-    EVENT_INACTIVITY,
-    EVENT_UNATTENDED,
-    EVENT_UNDERSTAFFED,
-    NO_PERSON,
-    EventEngine,
-    SecurityEvent,
-    ZoneDef,
-    format_timestamp,
-)
+from sentinel.zones.engine import ZoneDef
 from sentinel.zones.presence import END_LOST, ZoneVisitRecord
 
 ACTIVE = "active"
@@ -42,7 +28,6 @@ UNCLEAR = "unclear"  # hands not visible at a station where hand movement matter
 WORK = "work"
 BREAK = "break"
 OFF = "off"  # outside every shift
-
 
 
 # --------------------------------------------------------------------------------------
@@ -186,24 +171,6 @@ def join_visits(visits: list[ZoneVisitRecord]) -> list[Presence]:
 
 
 # --------------------------------------------------------------------------------------
-# Headcount
-# --------------------------------------------------------------------------------------
-def _headcount(presences: list[Presence], now_s: float) -> list[tuple[float, float, int]]:
-    """(start, end, people inside) pieces that cover 0..now_s."""
-    changes: dict[float, int] = {0.0: 0, now_s: 0}
-    for presence in presences:
-        end = now_s if presence.exit_s is None else presence.exit_s
-        changes[presence.entry_s] = changes.get(presence.entry_s, 0) + 1
-        changes[end] = changes.get(end, 0) - 1
-    pieces, count = [], 0
-    ordered = sorted(changes)
-    for start, end in zip(ordered, ordered[1:]):
-        count += changes[start]
-        pieces.append((start, end, count))
-    return pieces
-
-
-# --------------------------------------------------------------------------------------
 # Work status
 # --------------------------------------------------------------------------------------
 def split_presence(
@@ -227,222 +194,3 @@ def split_presence(
     unclear = [piece for part in rest for piece in subtract(part, judged)]
     active = [piece for part in rest for piece in subtract(part, unclear)]
     return {ACTIVE: active, IDLE: idle, UNCLEAR: unclear}
-
-
-@dataclass
-class StationStatus:
-    """Status of one workstation. The *_s totals are worker-seconds within working time."""
-
-    zone: ZoneDef
-    period: str  # WORK, BREAK or OFF right now
-    present: int = 0
-    active: int = 0
-    idle: int = 0
-    unclear: int = 0
-    active_s: float = 0.0
-    idle_s: float = 0.0
-    unclear_s: float = 0.0
-    away_s: float = 0.0
-    break_s: float = 0.0
-    expected_s: float = 0.0
-
-    @property
-    def missing(self) -> int:
-        return max(0, self.zone.crew_size - self.present)
-
-    @property
-    def attendance(self) -> float | None:
-        """Share of the expected worker time that was covered, 0-1."""
-        return 1.0 - self.away_s / self.expected_s if self.expected_s > 0 else None
-
-    @property
-    def label(self) -> str:
-        if self.period != WORK:
-            return "Break" if self.period == BREAK else "Off shift"
-        if self.present == 0:
-            return "Empty"
-        return f"{self.missing} missing" if self.missing else "Fully staffed"
-
-
-@dataclass
-class StationHour:
-    """The totals of one station within one clock hour and shift."""
-
-    status: StationStatus
-    hour_start: datetime
-    shift_name: str  # "" when no shifts are set
-    shift_date: date_type
-
-
-class StationMonitor:
-    """Work status and alerts for every workstation zone. Call update() after EventEngine.update()
-    and ActivityMonitor.update(). Without an ActivityMonitor only presence is judged."""
-
-    def __init__(
-        self,
-        engine: EventEngine,
-        monitor: ActivityMonitor | None = None,
-        schedule: Schedule | None = None,
-        check_s: float = config.STATION_CHECK_S,
-    ) -> None:
-        self.check_s = check_s
-        self.engine = engine
-        self.monitor = monitor
-        self.schedule = schedule or Schedule()
-        self.stations = [zone for zone in engine.zones if zone.zone_type == "workstation"]
-        self._alerted: set[tuple] = set()
-        self._last_check = -math.inf
-
-    def _collect(self, now_s: float) -> tuple[dict[str, list[Presence]], dict[int, list[MotionPeriod]]]:
-        presences: dict[str, list[Presence]] = {zone.zone_id: [] for zone in self.stations}
-        for presence in join_visits(self.engine.visits):
-            # People passing through, and brief false detections, do not count. Newcomers count
-            # (from their entry) once they have stayed; whoever is there at the start counts at once.
-            short = presence.duration_s(now_s) < config.PASSING_BY_S and (
-                presence.entry_s > 1.0 or not presence.still_inside
-            )
-            if presence.zone_id in presences and not short:
-                presences[presence.zone_id].append(presence)
-        motion: dict[int, list[MotionPeriod]] = {}
-        for period in self.monitor.motion if self.monitor else []:
-            motion.setdefault(period.track_id, []).append(period)
-        return presences, motion
-
-    @staticmethod
-    def _add_totals(
-        row: StationStatus,
-        presences: list[Presence],
-        motion: dict[int, list[MotionPeriod]],
-        now_s: float,
-        work: list[Interval],
-        breaks: list[Interval],
-    ) -> None:
-        """Fill the totals and the current headcount of row."""
-        zone = row.zone
-        for presence in presences:
-            parts = split_presence(
-                zone, presence, [p for tid in presence.track_ids for p in motion.get(tid, [])], now_s
-            )
-            row.active_s += total_seconds(overlap(parts[ACTIVE], work))
-            row.idle_s += total_seconds(overlap(parts[IDLE], work))
-            row.unclear_s += total_seconds(overlap(parts[UNCLEAR], work))
-            if presence.still_inside:
-                row.present += 1
-                latest = max(parts, key=lambda name: max((end for _, end in parts[name]), default=-1.0))
-                setattr(row, latest, getattr(row, latest) + 1)
-        for start, end, count in _headcount(presences, now_s):
-            row.away_s += max(0, zone.crew_size - count) * total_seconds(overlap([(start, end)], work))
-        row.expected_s = total_seconds(work) * zone.crew_size
-        row.break_s = total_seconds(breaks) * zone.crew_size
-
-    def status(self, now_s: float) -> list[StationStatus]:
-        presences, motion = self._collect(now_s)
-        work, breaks = self.schedule.intervals(now_s, WORK), self.schedule.intervals(now_s, BREAK)
-        period = self.schedule.at(now_s)[0]
-        result = [StationStatus(zone, period) for zone in self.stations]
-        for row in result:
-            self._add_totals(row, presences[row.zone.zone_id], motion, now_s, work, breaks)
-        return result
-
-    def hourly(self, from_s: float, now_s: float) -> list[StationHour]:
-        """Totals per clock hour and shift, for every hour that overlaps from_s..now_s. The hours are
-        complete from the start of the run, also when from_s is in the middle of one."""
-        started = self.schedule.started_at
-        if started is None or not self.stations:
-            return []
-        presences, motion = self._collect(now_s)
-        hour = (started + timedelta(seconds=from_s)).replace(minute=0, second=0, microsecond=0)
-        result: list[StationHour] = []
-        while (hour - started).total_seconds() < now_s:
-            begin = max(0.0, (hour - started).total_seconds())
-            end = min(now_s, (hour + timedelta(hours=1) - started).total_seconds())
-            shifts: dict[str, tuple[date_type, list[Interval], list[Interval]]] = {}
-            for a, b, kind, shift in self.schedule.pieces(begin, end):
-                if kind == OFF:
-                    continue
-                name = shift.name if shift else ""
-                entry = shifts.setdefault(name, (self.schedule.shift_date((a + b) / 2, shift), [], []))
-                entry[1 if kind == WORK else 2].append((a, b))
-            for name, (date, work, breaks) in shifts.items():
-                for zone in self.stations:
-                    row = StationStatus(zone, WORK)
-                    inside = [
-                        p
-                        for p in presences[zone.zone_id]
-                        if p.entry_s < end and (p.exit_s is None or p.exit_s > begin)
-                    ]
-                    self._add_totals(row, inside, motion, now_s, work, breaks)
-                    result.append(StationHour(row, hour, name, date))
-            hour += timedelta(hours=1)
-        return result
-
-    def update(self, timestamp_s: float, frame_bgr: np.ndarray) -> list[SecurityEvent]:
-        """Raise the alerts that became due. Checks once per check_s of video time."""
-        t = float(timestamp_s)
-        if not self.stations or t - self._last_check < self.check_s:
-            return []
-        self._last_check = t
-        if self.schedule.at(t)[0] != WORK:
-            return []
-        work = self.schedule.intervals(t, WORK)
-        # Timers restart after a break. At the very second it ends, the last interval is older.
-        work_since = work[-1][0] if work and work[-1][1] == t else t
-        presences, motion = self._collect(t)
-        events: list[SecurityEvent] = []
-        for zone in self.stations:
-            events += self._check_staffing(zone, presences[zone.zone_id], work_since, t, frame_bgr)
-            events += self._check_idle(zone, presences[zone.zone_id], motion, work_since, t, frame_bgr)
-        return events
-
-    def _once(self, *key) -> bool:
-        """True the first time a situation is reported."""
-        if key in self._alerted:
-            return False
-        self._alerted.add(key)
-        return True
-
-    def _check_staffing(self, zone, presences, work_since, t, frame_bgr) -> list[SecurityEvent]:
-        if zone.unattended_limit_s <= 0:
-            return []
-        present = sum(1 for presence in presences if presence.still_inside)
-        if present >= zone.crew_size:
-            return []
-        needed = 1 if present == 0 else zone.crew_size
-        since = work_since
-        for _, end, count in _headcount(presences, t):
-            if count >= needed:
-                since = max(since, end)
-        if t - since < zone.unattended_limit_s:
-            return []
-        event_type = EVENT_UNATTENDED if present == 0 else EVENT_UNDERSTAFFED
-        if not self._once(event_type, zone.zone_id, round(since, 1)):
-            return []
-        what = "has been empty" if present == 0 else f"has had fewer than {zone.crew_size} workers (now {present})"
-        text = (
-            f"'{zone.name}' {what} for {t - since:.0f} s (limit {zone.unattended_limit_s:g} s, "
-            f"since {format_timestamp(since)})."
-        )
-        return [self.engine.raise_event(event_type, NO_PERSON, zone, t, text, frame_bgr)]
-
-    def _check_idle(self, zone, presences, motion, work_since, t, frame_bgr) -> list[SecurityEvent]:
-        events: list[SecurityEvent] = []
-        for presence in presences:
-            if not presence.still_inside:
-                continue
-            periods = [p for tid in presence.track_ids for p in motion.get(tid, [])]
-            idle = split_presence(zone, presence, periods, t)[IDLE]
-            if not idle or t - idle[-1][1] > self.check_s:
-                continue
-            since = max(idle[-1][0], work_since)
-            if t - since >= zone.inactive_limit_s and self._once(
-                EVENT_INACTIVITY, zone.zone_id, presence.visit_no, round(since, 1)
-            ):
-                text = (
-                    f"Person ID {presence.track_ids[-1]} is possibly idle in '{zone.name}': no movement for "
-                    f"{t - since:.0f} s (limit {zone.inactive_limit_s:g} s, since {format_timestamp(since)}). "
-                    "Please check."
-                )
-                events.append(
-                    self.engine.raise_event(EVENT_INACTIVITY, presence.track_ids[-1], zone, t, text, frame_bgr)
-                )
-        return events

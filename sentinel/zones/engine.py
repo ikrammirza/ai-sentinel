@@ -48,7 +48,8 @@ EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
 EVENT_EXIT = "RESTRICTED_AREA_EXIT"
 EVENT_LOITERING = "LOITERING"
 EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT, EVENT_LOITERING)
-# Workstation rules. They appear in counts() only once they have occurred.
+# Legacy event types of the removed workstation rules. Nothing raises them any more; they are kept
+# so that events already saved under these names can still be labelled.
 EVENT_INACTIVITY = "INACTIVITY"
 EVENT_UNATTENDED = "WORKSTATION_UNATTENDED"
 EVENT_UNDERSTAFFED = "WORKSTATION_UNDERSTAFFED"
@@ -162,7 +163,8 @@ class ZoneDef:
     color_hex: str = "#FFC800"
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
     zone_type: str = "restricted"
-    # Workstation settings, used by workforce.StationMonitor. A limit of 0 turns the rule off.
+    # Former workstation settings. No rule uses them any more; they are kept so saved zones load
+    # and save unchanged. work_type is still read by workforce.split_presence().
     inactive_limit_s: float = 0.0
     unattended_limit_s: float = 0.0
     work_type: str = config.DEFAULT_WORK_TYPE

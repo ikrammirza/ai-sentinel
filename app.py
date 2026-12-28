@@ -1,8 +1,8 @@
 """AI Sentinel: Streamlit interface.
 
 Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
-zone alerts, zone analytics, activity analysis and the work status of each station's crew.
-Workers, shifts and crews are managed in pages/1_Workers_and_Shifts.py.
+zone alerts, zone analytics and activity analysis.
+Workers and shifts are managed in pages/1_Workers_and_Shifts.py.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ from sentinel.vision.video import (
     save_uploaded_video,
     validate_video,
 )
-from sentinel.workforce import Schedule, StationMonitor, join_visits
+from sentinel.workforce import Schedule, join_visits
 from sentinel.zones.analytics import summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -100,7 +100,7 @@ STATUS_LABELS = {
     "error": "● ERROR: video rejected",
 }
 
-EVENT_ICONS = {
+EVENT_ICONS = {  # also covers legacy types that are no longer raised
     EVENT_ENTRY: "🚨",
     EVENT_LOITERING: "⏱️",
     EVENT_EXIT: "🚪",
@@ -160,7 +160,6 @@ def reset_detection() -> None:
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # event-engine state is discarded with the run
     st.session_state.det_monitor = None
-    st.session_state.det_stations = None
 
 
 def start_detection() -> None:
@@ -168,7 +167,6 @@ def start_detection() -> None:
     st.session_state.det_error = ""
     st.session_state.det_engine = None  # a fresh engine is created when the run starts
     st.session_state.det_monitor = None
-    st.session_state.det_stations = None
     st.session_state.det_state = "running"
 
 
@@ -185,7 +183,8 @@ if "det_state" not in st.session_state:
 # ---------- Zone state ----------
 # st.session_state.zones is the single source of truth: a list of dicts
 #   {"id", "name", "type", "points" (normalized (x, y) tuples), "color" (#RRGGBB), "loiter_s",
-#    "inactive_s", "unattended_s", "work_type", "crew_size"}. The last four are for workstations.
+#    "inactive_s", "unattended_s", "work_type", "crew_size"}. The last four are no longer used by
+#    any rule; they are kept so saved zones load and save unchanged.
 # Widgets for the SELECTED zone are keyed by its id and write back into that zone's dict only,
 # so editing one zone never touches the others.
 def _new_zone_id() -> str:
@@ -296,14 +295,6 @@ def _set_zones(zones: list[dict]) -> None:
     st.session_state.zones = zones
     st.session_state.selected_zone_id = zones[0]["id"] if zones else None
     st.session_state.zone_text_dirty = {z["id"] for z in zones}
-
-
-def work_type_changed(zone_id: str) -> None:
-    """Give the zone the idle limit that suits its new type of work."""
-    zone = next(z for z in st.session_state.zones if z["id"] == zone_id)
-    zone["work_type"] = st.session_state[f"zone_work_{zone_id}"]
-    zone["inactive_s"] = config.WORK_TYPE_IDLE_S[zone["work_type"]]
-    st.session_state.pop(f"zone_inactive_{zone_id}", None)  # redraw the box with the new value
 
 
 @dataclass(frozen=True)
@@ -643,63 +634,6 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
         )
 
 
-def load_crews(camera: str, shift) -> dict[str, list[str]]:
-    """Lower-case zone name -> names of the workers assigned to it in this shift."""
-    crews: dict[str, list[str]] = {}
-    if shift is None:
-        return crews
-    try:
-        for row in get_db().load_assignments(shift.shift_id):
-            if row["camera"].lower() == camera.strip().lower():
-                crews.setdefault(row["zone"].lower(), []).append(row["worker"])
-    except sqlite3.Error:
-        pass  # the names are extra information; the station figures do not depend on them
-    return crews
-
-
-def render_stations(container, stations: StationMonitor | None, crews: dict, now_s: float) -> None:
-    """Work status and worker time for every workstation."""
-    with container.container():
-        st.markdown("#### Workstations")
-        if stations is None:
-            st.caption("Crew status appears here during analysis.")
-            return
-        if not stations.stations:
-            st.caption("No workstation zones. Set a zone's type to Workstation to follow its crew.")
-            return
-        rows = stations.status(now_s)
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "Station": row.zone.name,
-                        "Work": row.zone.work_type.capitalize(),
-                        "Status": row.label,
-                        "Present": f"{row.present} of {row.zone.crew_size}",
-                        "Active now": row.active,
-                        "Possibly idle now": row.idle,
-                        "Can't tell now": row.unclear,
-                        "Attendance": f"{row.attendance:.0%}" if row.attendance is not None else "—",
-                        "Active": format_timestamp(row.active_s),
-                        "Possibly idle": format_timestamp(row.idle_s),
-                        "Can't tell": format_timestamp(row.unclear_s),
-                        "Away": format_timestamp(row.away_s),
-                        "Break": format_timestamp(row.break_s),
-                        "Crew": ", ".join(crews.get(row.zone.name.lower(), [])) or "—",
-                    }
-                    for row in rows
-                ]
-            ),
-            hide_index=True,
-            use_container_width=True,
-        )
-        st.caption(
-            "Times are worker time: two people present for 5 minutes count as 10. The camera counts people but "
-            "does not know who they are, so figures belong to the whole crew. 'Possibly idle' means no "
-            "movement was seen for the station's limit; check before acting on it."
-        )
-
-
 def activity_timeline(segments: list) -> alt.LayerChart:
     """One row per person; coloured bars show what they were doing over the video."""
     tracked: dict[int, float] = {}
@@ -840,7 +774,7 @@ def render_event_panel(container, engine, allow_download: bool = False) -> None:
         if engine is None or not engine.events:
             st.caption(
                 "No security events yet. Events appear here when a tracked person enters "
-                "a restricted or hazard zone, or when a workstation rule is broken."
+                "a restricted or hazard zone."
             )
             if engine is not None and engine.last_error:
                 st.warning(engine.last_error)
@@ -1176,59 +1110,6 @@ with st.sidebar:
             )
         )
 
-        if selected_zone["type"] == "workstation":
-            work_types = list(config.WORK_TYPE_IDLE_S)
-            st.selectbox(
-                "Type of work",
-                options=work_types,
-                index=work_types.index(selected_zone["work_type"]),
-                format_func={"computer": "Computer / design", "machine": "Machine", "tools": "Tools"}.get,
-                key=f"zone_work_{zone_id}",
-                on_change=work_type_changed,
-                args=(zone_id,),
-                disabled=is_running,
-                help="Computer: being at the desk is active. Machine: being at the machine is active until "
-                "nothing moves for the idle limit. Tools: hands must be visible and moving.",
-            )
-            selected_zone["crew_size"] = int(
-                st.number_input(
-                    "Workers expected",
-                    min_value=1,
-                    max_value=100,
-                    value=selected_zone["crew_size"],
-                    key=f"zone_crew_{zone_id}",
-                    disabled=is_running,
-                    help="How many should be here at the same time. Use a lower number if the camera cannot "
-                    "see all of them at once.",
-                )
-            )
-            selected_zone["unattended_s"] = 60.0 * float(
-                st.number_input(
-                    "Alert when workers are away for (minutes, 0 = off)",
-                    min_value=0.0,
-                    max_value=600.0,
-                    value=selected_zone["unattended_s"] / 60.0,
-                    step=0.5,
-                    key=f"zone_unattended_{zone_id}",
-                    disabled=is_running,
-                )
-            )
-            if selected_zone["work_type"] == "computer":
-                st.caption("No idle limit for computer work: sitting still is normal there.")
-            else:
-                selected_zone["inactive_s"] = 60.0 * float(
-                    st.number_input(
-                        "Possibly idle after no movement for (minutes, 0 = off)",
-                        min_value=0.0,
-                        max_value=600.0,
-                        value=selected_zone["inactive_s"] / 60.0,
-                        step=0.5,
-                        key=f"zone_inactive_{zone_id}",
-                        disabled=is_running or not analyse_activity,
-                        help="Judged only while an arm is visible. Needs 'Analyse activity'.",
-                    )
-                )
-
         # Keep the polygon text box in sync with the clicked corners. This must happen BEFORE the
         # text_area below is created (Streamlit forbids changing a widget's value afterwards).
         text_key = f"zone_text_{zone_id}"
@@ -1454,7 +1335,6 @@ ui = {
     "vtime": event_cols[3].empty(),
     "summary": st.empty(),
     "zones": st.empty(),
-    "stations": st.empty(),
     "alerts": st.empty(),
     "analytics": st.empty(),
     "activity": st.empty(),
@@ -1469,13 +1349,6 @@ if det_state != "running":
     render_live_stats(ui, stats or new_stats())
 
     engine = st.session_state.get("det_engine")
-    if stats:
-        now_s = stats["video_time_s"]
-        station_monitor = st.session_state.get("det_stations")
-        shift_now = station_monitor.schedule.at(now_s)[1] if station_monitor else None
-        render_stations(
-            ui["stations"], station_monitor, load_crews(st.session_state.camera_name, shift_now), now_s
-        )
     run_ended = det_state in ("finished", "stopped", "error")
     render_event_panel(ui["alerts"], engine, allow_download=run_ended)
     render_zone_analytics(
@@ -1589,11 +1462,7 @@ else:
         st.rerun()
     st.session_state.det_engine = engine  # fresh engine: no state carried over from earlier runs
     monitor = ActivityMonitor() if analyse_activity else None
-    stations = StationMonitor(engine, monitor, schedule)
     st.session_state.det_monitor = monitor
-    st.session_state.det_stations = stations
-    crews = load_crews(st.session_state.camera_name, schedule.at(0.0)[1])
-    render_stations(ui["stations"], stations, crews, 0.0)
     render_event_panel(ui["alerts"], engine)
     render_zone_analytics(ui["analytics"], engine, 0.0)
     render_activity(ui["activity"], engine, monitor, 0.0)
@@ -1621,7 +1490,6 @@ else:
                 engine.visits,
                 engine.events,
                 monitor.segments if monitor else None,
-                stations.status(stats["video_time_s"]),
             )
             stats["db_error"] = ""
         except sqlite3.Error as exc:
@@ -1630,7 +1498,7 @@ else:
     run_status = RUN_STOPPED  # kept when Streamlit interrupts the loop (Stop / Reset)
     start_time = last_analytics = last_save = time.perf_counter()
     frames = process_video(
-        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor, stations
+        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor
     )
     try:
         with closing(frames):
@@ -1663,7 +1531,6 @@ else:
                 if result.new_events:
                     render_event_panel(ui["alerts"], engine)
                 if now - last_analytics >= ANALYTICS_REFRESH_S:
-                    render_stations(ui["stations"], stations, crews, result.timestamp_s)
                     render_zone_analytics(ui["analytics"], engine, result.timestamp_s)
                     render_activity(ui["activity"], engine, monitor, result.timestamp_s)
                     last_analytics = now

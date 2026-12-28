@@ -91,14 +91,12 @@ STILL_BODY_SPEED = 0.3  # above this hip speed a person is never "inactive"
 STILL_ARM_SPREAD = 0.04  # arm movement (torso lengths) below this counts as no movement
 MOTION_CONFIRM_S = 2.0  # movement or stillness must last this long before it is accepted
 
-# ---------- Workstations ----------
-# Work type -> "possibly idle" limit for new stations, in seconds without movement (0 = never).
+# ---------- Former workstation settings ----------
+# Defaults still stored with new zones (no rule uses them any more). Work type -> idle limit in seconds.
 WORK_TYPE_IDLE_S: dict[str, float] = {"computer": 0.0, "machine": 600.0, "tools": 180.0}
 DEFAULT_WORK_TYPE = "machine"
-STATION_AWAY_S = 300.0  # alert when workers are missing for this long (0 = never)
+STATION_AWAY_S = 300.0  # stored with new zones; no longer raises an alert
 
-STATION_CHECK_S = 1.0  # how often station alerts are evaluated
-PASSING_BY_S = 10.0  # people count as present (from their entry) after staying this long
 REJOIN_GAP_S = 10.0  # a lost person who reappears within this time is the same visit...
 REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person heights)
 

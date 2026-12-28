@@ -18,7 +18,7 @@ from sentinel.activity.monitor import ActivitySegment
 from sentinel.vision.cameras import Camera
 from sentinel.zones.engine import SecurityEvent
 from sentinel.zones.presence import ZoneVisitRecord
-from sentinel.workforce import Shift, StationHour, StationStatus
+from sentinel.workforce import Shift
 
 RUN_RUNNING = "running"
 RUN_FINISHED = "finished"
@@ -258,25 +258,12 @@ class Database:
             row = conn.execute("SELECT heartbeat FROM service").fetchone()
         return max(0.0, unix_time() - row["heartbeat"]) if row else None
 
-    def publish_status(
-        self, camera_id: int, state: str, message: str, fps: float, people: int, stations: list[StationStatus]
-    ) -> None:
-        rows = [
-            {
-                "name": s.zone.name,
-                "status": s.label,
-                "crew_size": s.zone.crew_size,
-                "present": s.present,
-                "active": s.active,
-                "idle": s.idle,
-                "unclear": s.unclear,
-            }
-            for s in stations
-        ]
+    def publish_status(self, camera_id: int, state: str, message: str, fps: float, people: int) -> None:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO live_status VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (camera_id, state, message, unix_time(), fps, people, json.dumps(rows)),
+                # The last column held station status; it stays in the table and is now always empty.
+                (camera_id, state, message, unix_time(), fps, people, "[]"),
             )
 
     def clear_status(self, camera_id: int) -> None:
@@ -450,8 +437,6 @@ class Database:
         visits: list[ZoneVisitRecord],
         events: list[SecurityEvent],
         activities: list[ActivitySegment] | None = None,
-        stations: list[StationStatus] | None = None,
-        hours: list[StationHour] | None = None,
     ) -> None:
         """Store the run's current results. Safe to call repeatedly while it is running."""
         with self._connect() as conn:
@@ -478,44 +463,5 @@ class Database:
                 [
                     (run_id, a.segment_no, a.track_id, a.activity, a.start_s, a.end_s, a.inactive_s)
                     for a in activities or []
-                ],
-            )
-            conn.executemany(
-                "INSERT OR REPLACE INTO station_totals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        run_id,
-                        s.zone.name,
-                        s.zone.work_type,
-                        s.zone.crew_size,
-                        s.active_s,
-                        s.idle_s,
-                        s.unclear_s,
-                        s.away_s,
-                        s.break_s,
-                        s.expected_s,
-                    )
-                    for s in stations or []
-                ],
-            )
-            conn.executemany(
-                "INSERT OR REPLACE INTO station_hours VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        run_id,
-                        h.status.zone.name,
-                        h.hour_start.isoformat(),
-                        h.shift_name,
-                        h.shift_date.isoformat(),
-                        h.status.zone.work_type,
-                        h.status.zone.crew_size,
-                        h.status.active_s,
-                        h.status.idle_s,
-                        h.status.unclear_s,
-                        h.status.away_s,
-                        h.status.break_s,
-                        h.status.expected_s,
-                    )
-                    for h in hours or []
                 ],
             )

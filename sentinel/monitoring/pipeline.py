@@ -19,7 +19,6 @@ from sentinel.vision.detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_det
 from sentinel.zones.engine import EventEngine, SecurityEvent
 from sentinel.vision.tracker import reset_tracking, track_objects
 from sentinel.vision.video import VideoProcessingError
-from sentinel.workforce import StationMonitor
 
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
@@ -47,7 +46,6 @@ def process_frame(
     imgsz: int = DEFAULT_IMGSZ,
     people_only: bool = False,
     monitor: ActivityMonitor | None = None,
-    stations: StationMonitor | None = None,
 ) -> FrameResult:
     """Track, evaluate and annotate one picture. Call in time order for each camera or video."""
     started = time.perf_counter()
@@ -64,8 +62,6 @@ def process_frame(
     new_events = engine.update(detections, timestamp_s, annotated)
     if monitor is not None:
         monitor.update(detections, timestamp_s, frame.shape[0])
-    if stations is not None:
-        new_events = new_events + stations.update(timestamp_s, annotated)
     return FrameResult(frame_idx, timestamp_s, annotated, detections, new_events, infer_ms)
 
 
@@ -79,7 +75,6 @@ def process_video(
     people_only: bool = False,
     frame_step: int = 1,
     monitor: ActivityMonitor | None = None,
-    stations: StationMonitor | None = None,
 ) -> Iterator[FrameResult]:
     """Yield one FrameResult per processed frame. A monitor needs a pose model.
 
@@ -101,7 +96,7 @@ def process_video(
                 continue
 
             yield process_frame(
-                frame, frame_idx, frame_idx / fps, model, engine, conf, imgsz, people_only, monitor, stations
+                frame, frame_idx, frame_idx / fps, model, engine, conf, imgsz, people_only, monitor
             )
     finally:
         cap.release()

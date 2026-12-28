@@ -30,7 +30,7 @@ from sentinel.zones.engine import EventEngine, ZoneDef
 from sentinel.zones.geometry import ZoneConfigError
 from sentinel.monitoring.pipeline import process_frame
 from sentinel.vision.tracker import reset_tracking
-from sentinel.workforce import Schedule, Shift, StationMonitor
+from sentinel.workforce import Shift
 
 log = logging.getLogger("ai_sentinel")
 
@@ -115,9 +115,6 @@ class Session:
             self.warning = f"Zones not used: {exc}"
             self.engine = self._engine([])
         self.monitor = ActivityMonitor(config.LIVE_ACTIVITY_WINDOW_S, config.LIVE_LOST_TRACK_TIMEOUT_S)
-        self.stations = StationMonitor(
-            self.engine, self.monitor, Schedule(schedule_shifts, self.started_at), config.LIVE_SAVE_INTERVAL_S
-        )
         self.run_id = db.start_run(camera.name, LIVE_RUN_NAME, self.started_at)
         self.last_t = 0.0
         self._visits, self._events, self._activities = Unsaved(), Unsaved(), Unsaved()
@@ -126,12 +123,8 @@ class Session:
     def _engine(zones: list[ZoneDef]) -> EventEngine:
         return EventEngine(zones, config.LIVE_TRANSITION_FRAMES, config.LIVE_LOST_TRACK_TIMEOUT_S)
 
-    def save(self, status: str = RUN_RUNNING) -> list:
-        """Store what changed and return the station status."""
-        stations = self.stations.status(self.last_t)
-        # Hours can still change backwards: "possibly idle" is decided only after its limit.
-        longest = max((zone.inactive_limit_s for zone in self.stations.stations), default=0.0)
-        hours = self.stations.hourly(max(0.0, self.last_t - longest - 2 * config.REJOIN_GAP_S), self.last_t)
+    def save(self, status: str = RUN_RUNNING) -> None:
+        """Store what changed."""
         engine, monitor = self.engine, self.monitor
         self.db.save_run(
             self.run_id,
@@ -140,14 +133,11 @@ class Session:
             self._visits.batch(engine.visits),
             self._events.batch(engine.events),
             self._activities.batch(monitor.segments),
-            stations,
-            hours,
         )
         current = monitor.current_segment_numbers()
         self._visits.done(engine.visits, lambda visit: visit.exit_s is None)
         self._events.done(engine.events, lambda event: False)
         self._activities.done(monitor.segments, lambda segment: segment.segment_no in current)
-        return stations
 
     def close(self) -> None:
         self.engine.finalize(self.last_t)
@@ -210,11 +200,10 @@ class CameraWorker:
         if self._nothing_new(frame, now):
             session.engine.update([], t, frame)
             session.monitor.update([], t, frame.shape[0])
-            session.stations.update(t, frame)
             return True
         result = process_frame(
             frame, 0, t, self.model, session.engine, imgsz=config.LIVE_IMGSZ, people_only=True,
-            monitor=session.monitor, stations=session.stations,
+            monitor=session.monitor,
         )
         self.last_inference = now
         self.people = sum(1 for det in result.detections if det["label"] == "PERSON")
@@ -264,13 +253,12 @@ class CameraWorker:
     def publish(self, error: str = "") -> None:
         """Save results and the live status shown on the web pages."""
         self.last_publish = time.monotonic()
-        stations = []
         message = error or self.stream.message
         if self.session:
-            stations = self.session.save()
+            self.session.save()
             message = message or self.session.warning
         self.db.publish_status(
-            self.camera.camera_id, self.stream.state, message, self.fps(), self.people if self.session else 0, stations
+            self.camera.camera_id, self.stream.state, message, self.fps(), self.people if self.session else 0
         )
 
     def end_session(self) -> None:

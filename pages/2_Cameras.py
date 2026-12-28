@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 
 import cv2
-import pandas as pd
 import streamlit as st
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -135,24 +134,6 @@ def live_view() -> None:
                 st.warning(status["message"])
             if 0 < status["fps"] < config.LIVE_MIN_FPS:
                 st.warning("Too slow to judge movement reliably. Use fewer cameras or a faster PC.")
-            if status["stations"]:
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {
-                                "Station": s["name"],
-                                "Status": s["status"],
-                                "Present": f"{s['present']} of {s['crew_size']}",
-                                "Active": s["active"],
-                                "Possibly idle": s["idle"],
-                                "Can't tell": s["unclear"],
-                            }
-                            for s in status["stations"]
-                        ]
-                    ),
-                    hide_index=True,
-                    use_container_width=True,
-                )
 
 
 live_view()
