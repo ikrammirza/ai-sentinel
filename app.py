@@ -2,7 +2,7 @@
 
 Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
 zone alerts, zone analytics and activity analysis.
-Workers and shifts are managed in pages/1_Workers_and_Shifts.py.
+Workers are managed in pages/1_Workers.py.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, time as clock_time
 from pathlib import Path
 
 import altair as alt
@@ -73,7 +72,7 @@ from sentinel.vision.video import (
     save_uploaded_video,
     validate_video,
 )
-from sentinel.workforce import Schedule, join_visits
+from sentinel.workforce import join_visits
 from sentinel.zones.analytics import summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -981,31 +980,6 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("Shift")
-    try:
-        shifts = get_db().load_shifts()
-    except sqlite3.Error as exc:
-        shifts = []
-        st.warning(f"Could not load the shifts: {exc}")
-    use_shifts = st.checkbox(
-        "Apply shift and break times",
-        value=False,
-        disabled=is_running or not shifts,
-        help="Breaks and off-shift time are not counted as away and raise no alerts. Add shifts on the "
-        "'Workers and Shifts' page.",
-    )
-    recorded_at = None
-    if use_shifts and shifts:
-        date_col, time_col = st.columns(2)
-        recorded_at = datetime.combine(
-            date_col.date_input("Recorded on", key="recorded_date", disabled=is_running),
-            time_col.time_input(
-                "Start time", value=clock_time(9, 0), step=60, key="recorded_time", disabled=is_running
-            ),
-        )
-    schedule = Schedule(shifts, recorded_at)
-
-    st.divider()
     st.header("Camera & Zones")
     st.session_state.camera_name = st.text_input(
         "Camera name",
@@ -1474,7 +1448,7 @@ else:
 
     run_id = None
     try:
-        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name, schedule.started_at)
+        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name)
     except sqlite3.Error as exc:
         stats["db_error"] = str(exc)  # analysis still works without the database
 

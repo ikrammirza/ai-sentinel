@@ -137,11 +137,6 @@ def live_view() -> None:
 
 
 live_view()
-if not db.load_shifts():
-    st.caption(
-        "No shifts are set, so every hour counts as working time and empty stations raise alerts at night too. "
-        "Add your shifts on the 'Workers and Shifts' page."
-    )
 
 # ---------- Add or edit ----------
 st.divider()

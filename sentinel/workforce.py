@@ -1,19 +1,17 @@
-"""Shifts, joined visits and work-type rules for AI Sentinel.
+"""Joined visits and work-type rules for AI Sentinel.
 
 join_visits() joins a visit whose track was lost with the visit that continues it. split_presence()
 splits a stay into active, idle and unclear periods by type of work; it is kept as the reference for
 later engagement rules and is not connected to the app. "Active" means presence and movement that
 fit the type of work; it is not a measure of productivity.
 
-All times are VIDEO seconds. A Schedule links them to clock time. No Streamlit imports.
+All times are VIDEO seconds. No Streamlit imports.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date as date_type
-from datetime import datetime, time, timedelta
 
 from sentinel import config
 from sentinel.intervals import Interval, overlap, subtract
@@ -24,87 +22,6 @@ from sentinel.zones.presence import END_LOST, ZoneVisitRecord
 ACTIVE = "active"
 IDLE = "idle"
 UNCLEAR = "unclear"  # hands not visible at a station where hand movement matters
-
-WORK = "work"
-BREAK = "break"
-OFF = "off"  # outside every shift
-
-
-# --------------------------------------------------------------------------------------
-# Shifts
-# --------------------------------------------------------------------------------------
-@dataclass(frozen=True)
-class Shift:
-    """A daily shift. It runs past midnight when end is not later than start."""
-
-    shift_id: int
-    name: str
-    start: time
-    end: time
-    breaks: tuple[tuple[time, time], ...] = ()
-
-    def kind_at(self, moment: datetime) -> str:
-        now = moment.time()
-        if not _in_daily_range(now, self.start, self.end):
-            return OFF
-        return BREAK if any(_in_daily_range(now, a, b) for a, b in self.breaks) else WORK
-
-
-def _in_daily_range(now: time, start: time, end: time) -> bool:
-    return start <= now < end if start < end else now >= start or now < end
-
-
-class Schedule:
-    """Which parts of a run are working time. Without shifts, all of it is."""
-
-    def __init__(self, shifts: list[Shift] | None = None, started_at: datetime | None = None) -> None:
-        self.shifts = list(shifts or []) if started_at is not None else []
-        self.started_at = started_at
-
-    def at(self, t: float) -> tuple[str, Shift | None]:
-        """(WORK, BREAK or OFF, the shift) at a video time. The first matching shift counts."""
-        if not self.shifts:
-            return WORK, None
-        moment = self.started_at + timedelta(seconds=t)
-        for shift in self.shifts:
-            kind = shift.kind_at(moment)
-            if kind != OFF:
-                return kind, shift
-        return OFF, None
-
-    def pieces(self, start_s: float, end_s: float) -> list[tuple[float, float, str, Shift | None]]:
-        """start_s..end_s cut wherever a shift or break begins or ends: (start, end, kind, shift)."""
-        cuts = {start_s, end_s}
-        if self.shifts:
-            clock_times = {c for s in self.shifts for c in (s.start, s.end, *(x for b in s.breaks for x in b))}
-            date = (self.started_at + timedelta(seconds=start_s)).date()
-            last = (self.started_at + timedelta(seconds=end_s)).date()
-            while date <= last:
-                for clock in clock_times:
-                    offset = (datetime.combine(date, clock) - self.started_at).total_seconds()
-                    if start_s < offset < end_s:
-                        cuts.add(offset)
-                date += timedelta(days=1)
-        ordered = sorted(cuts)
-        return [(a, b, *self.at((a + b) / 2)) for a, b in zip(ordered, ordered[1:])]
-
-    def intervals(self, end_s: float, kind: str = WORK) -> list[Interval]:
-        """Parts of 0..end_s that are of the given kind."""
-        result: list[Interval] = []
-        for start, end, piece_kind, _ in self.pieces(0.0, end_s):
-            if piece_kind != kind:
-                continue
-            if result and result[-1][1] == start:
-                result[-1] = (result[-1][0], end)
-            else:
-                result.append((start, end))
-        return result
-
-    def shift_date(self, t: float, shift: Shift | None) -> date_type:
-        """The day a shift belongs to: a night shift counts for the day on which it started."""
-        moment = self.started_at + timedelta(seconds=t)
-        after_midnight = shift is not None and shift.end <= shift.start and moment.time() < shift.end
-        return moment.date() - timedelta(days=1) if after_midnight else moment.date()
 
 
 # --------------------------------------------------------------------------------------

@@ -30,7 +30,6 @@ from sentinel.zones.engine import EventEngine, ZoneDef
 from sentinel.zones.geometry import ZoneConfigError
 from sentinel.monitoring.pipeline import process_frame
 from sentinel.vision.tracker import reset_tracking
-from sentinel.workforce import Shift
 
 log = logging.getLogger("ai_sentinel")
 
@@ -103,7 +102,7 @@ class Session:
     """One uninterrupted period of one camera, stored as one run. A longer signal loss starts a
     new session, so the lost time never counts as workers being away."""
 
-    def __init__(self, db: Database, camera: Camera, started: float, schedule_shifts: list[Shift]) -> None:
+    def __init__(self, db: Database, camera: Camera, started: float) -> None:
         self.db = db
         self.started = started
         self.started_at = datetime.now()
@@ -147,10 +146,9 @@ class Session:
 class CameraWorker:
     """Analysis of one camera."""
 
-    def __init__(self, db: Database, camera: Camera, shifts: list[Shift]) -> None:
+    def __init__(self, db: Database, camera: Camera) -> None:
         self.db = db
         self.camera = camera
-        self.shifts = shifts
         self.model = load_model(POSE_MODEL_NAME)  # own copy: the tracker's memory lives in it
         self.stream = CameraStream(camera)
         self.stream.start()
@@ -187,7 +185,7 @@ class CameraWorker:
         if self.session is None:
             self.interruptions = self.stream.interruptions
             reset_tracking(self.model, restart_ids=False)
-            self.session = Session(self.db, self.camera, captured, self.shifts)
+            self.session = Session(self.db, self.camera, captured)
             self.picture_small = None
             height, width = frame.shape[:2]
             if width > config.LARGE_PICTURE_WIDTH and not self.session.warning:
@@ -283,11 +281,10 @@ class Service:
         self._settings: dict[int, tuple] = {}
 
     def refresh(self) -> None:
-        """Start, stop or restart cameras after their settings, zones or shifts changed."""
-        shifts = self.db.load_shifts()
+        """Start, stop or restart cameras after their settings or zones changed."""
         wanted = {camera.camera_id: camera for camera in self.db.load_cameras() if camera.enabled}
         settings = {
-            camera_id: (camera, repr(self.db.load_zones(camera.name)), repr(shifts))
+            camera_id: (camera, repr(self.db.load_zones(camera.name)))
             for camera_id, camera in wanted.items()
         }
         for camera_id in list(self.workers):
@@ -296,7 +293,7 @@ class Service:
         for camera_id, camera in wanted.items():
             if camera_id not in self.workers:
                 log.info("%s: connecting", camera.name)
-                self.workers[camera_id] = CameraWorker(self.db, camera, shifts)
+                self.workers[camera_id] = CameraWorker(self.db, camera)
                 self._settings[camera_id] = settings[camera_id]
 
     def run(self) -> None:

@@ -10,7 +10,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, time, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from time import time as unix_time
 
@@ -18,7 +18,6 @@ from sentinel.activity.monitor import ActivitySegment
 from sentinel.vision.cameras import Camera
 from sentinel.zones.engine import SecurityEvent
 from sentinel.zones.presence import ZoneVisitRecord
-from sentinel.workforce import Shift
 
 RUN_RUNNING = "running"
 RUN_FINISHED = "finished"
@@ -357,61 +356,6 @@ class Database:
                     conn.execute("UPDATE workers SET name = ?, code = ? WHERE id = ?", (*values, worker["id"]))
                 else:
                     conn.execute("INSERT INTO workers (name, code) VALUES (?, ?)", values)
-
-    def load_shifts(self) -> list[Shift]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM shifts ORDER BY start_time, name").fetchall()
-        return [
-            Shift(
-                row["id"],
-                row["name"],
-                time.fromisoformat(row["start_time"]),
-                time.fromisoformat(row["end_time"]),
-                tuple((time.fromisoformat(a), time.fromisoformat(b)) for a, b in json.loads(row["breaks"])),
-            )
-            for row in rows
-        ]
-
-    def save_shifts(self, shifts: list[Shift]) -> None:
-        """Replace the shifts. shift_id 0 means new; missing shifts lose their assignments."""
-        with self._connect() as conn:
-            self._delete_missing(conn, "shifts", [s.shift_id for s in shifts if s.shift_id])
-            for shift in shifts:
-                breaks = json.dumps([[a.isoformat(), b.isoformat()] for a, b in shift.breaks])
-                values = (shift.name.strip(), shift.start.isoformat(), shift.end.isoformat(), breaks)
-                if shift.shift_id:
-                    conn.execute(
-                        "UPDATE shifts SET name = ?, start_time = ?, end_time = ?, breaks = ? WHERE id = ?",
-                        (*values, shift.shift_id),
-                    )
-                else:
-                    conn.execute(
-                        "INSERT INTO shifts (name, start_time, end_time, breaks) VALUES (?, ?, ?, ?)", values
-                    )
-
-    def load_assignments(self, shift_id: int) -> list[dict]:
-        """Dicts with worker_id, worker, camera and zone for one shift."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT a.worker_id, w.name AS worker, c.name AS camera, a.zone_name AS zone "
-                "FROM assignments a JOIN workers w ON w.id = a.worker_id "
-                "JOIN cameras c ON c.id = a.camera_id WHERE a.shift_id = ? ORDER BY w.name",
-                (shift_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def save_crew(self, shift_id: int, camera: str, zone: str, worker_ids: list[int]) -> None:
-        """Set the crew of one station. Workers assigned elsewhere in this shift are moved."""
-        with self._connect() as conn:
-            camera_id = self._camera_id(conn, camera)
-            conn.execute(
-                "DELETE FROM assignments WHERE shift_id = ? AND camera_id = ? AND zone_name = ?",
-                (shift_id, camera_id, zone),
-            )
-            conn.executemany(
-                "INSERT OR REPLACE INTO assignments (shift_id, worker_id, camera_id, zone_name) VALUES (?, ?, ?, ?)",
-                [(shift_id, worker_id, camera_id, zone) for worker_id in worker_ids],
-            )
 
     # ---------- runs ----------
     def start_run(self, camera: str, video_name: str, recorded_at: datetime | None = None) -> int:
