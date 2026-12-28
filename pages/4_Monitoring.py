@@ -1,0 +1,501 @@
+"""AI Sentinel: monitoring. Start the background runner, start or stop live cameras, upload videos
+for analysis, and follow each monitoring session: its labelled picture and what it recorded.
+
+The runner (python service.py) does the analysis, so it continues when the browser is closed. People
+are shown by their tracker number ("Person 7"); assigning workers to them comes in a later step.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE_DIR))
+
+from sentinel import config
+from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
+from sentinel.storage.database import (
+    ENTRY_FIRST_SEEN_INSIDE,
+    REQUEST_PAUSE,
+    REQUEST_RESUME,
+    REQUEST_STOP,
+    SESSION_FINAL,
+    SESSION_LIVE,
+    SESSION_PAUSED,
+    SESSION_QUEUED,
+    SESSION_RUNNING,
+    Database,
+    MonitoringSession,
+    SessionError,
+)
+from sentinel.storage.migrate import V4
+from sentinel.ui.theme import CUSTOM_CSS
+from sentinel.vision.cameras import OFFLINE, ONLINE
+from sentinel.zones.presence import END_LEFT, END_LOST, END_RUN
+
+VIDEO_TYPES = ["mp4", "avi", "mov", "mkv", "m4v"]
+SESSION_LIST_LIMIT = 50
+STATUS_LABELS = {
+    "queued": "⏳ Waiting",
+    "running": "▶️ Running",
+    "paused": "⏸️ Paused",
+    "finished": "✅ Finished",
+    "stopped": "⏹️ Stopped",
+    "interrupted": "⚠️ Interrupted",
+    "failed": "❌ Failed",
+}
+END_LABELS = {END_LEFT: "left", END_LOST: "lost from view", END_RUN: "session ended"}
+POSTURES = ((WALKING, "Walking"), (STANDING, "Standing"), (SITTING, "Sitting"), (UNKNOWN, "Posture unknown"))
+
+st.set_page_config(page_title="AI Sentinel: Monitoring", page_icon="🛡️", layout="wide")
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+st.title("Monitoring")
+
+db = Database(config.DB_PATH)
+
+if db.schema_version() < V4:
+    st.warning(
+        "Monitoring needs the updated database layout (version 4). Stop the app and live monitoring, then "
+        "run this command in the project folder:"
+    )
+    st.code(f'python -m sentinel.storage.migrate "{config.DB_PATH}" --confirm-real', language="bash")
+    st.caption("The command backs up the database first and keeps all workers, cameras, zones and history.")
+    st.stop()
+
+state = st.session_state
+state.setdefault("monitor_selected", None)
+state.setdefault("monitor_upload_version", 0)
+if state.get("monitor_notice"):
+    level, text = state.monitor_notice
+    getattr(st, level)(text)
+    state.monitor_notice = None
+
+
+def notify(level: str, text: str) -> None:
+    state.monitor_notice = (level, text)
+
+
+# ---------- formatting ----------
+def duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    seconds = max(0, int(round(seconds)))
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def moment(session: MonitoringSession, t: float | None) -> str:
+    """Clock time when the session's start is known, otherwise video time."""
+    if t is None:
+        return "—"
+    if session.wall_clock_known and session.started_at:
+        return (datetime.fromisoformat(session.started_at) + timedelta(seconds=t)).strftime("%H:%M:%S")
+    minutes, seconds = divmod(t, 60)
+    hours, minutes = divmod(int(minutes), 60)
+    return f"{hours}:{minutes:02d}:{seconds:04.1f}"
+
+
+def local_time(utc_text: str | None) -> str:
+    if not utc_text:
+        return "—"
+    try:
+        return datetime.fromisoformat(utc_text.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return utc_text
+
+
+def session_start(session: MonitoringSession) -> str:
+    if session.started_at and session.wall_clock_known:
+        return datetime.fromisoformat(session.started_at).strftime("%Y-%m-%d %H:%M")
+    return local_time(session.created_at) + " (added)"
+
+
+def progress_text(session: MonitoringSession) -> str:
+    if session.kind == SESSION_LIVE:
+        return duration(session.processed_until_s)
+    if session.duration_s:
+        share = min(1.0, session.processed_until_s / session.duration_s)
+        return f"{share:.0%} of {duration(session.duration_s)}"
+    return duration(session.processed_until_s)
+
+
+def session_label(session: MonitoringSession) -> str:
+    kind = "Live" if session.kind == SESSION_LIVE else session.source_label
+    return f"#{session.id} · {session.camera_name} · {kind} · {STATUS_LABELS.get(session.status, session.status)}"
+
+
+def session_picture(session: MonitoringSession) -> Path:
+    """Where the runner writes the newest labelled picture (see monitoring/runner.py)."""
+    if session.kind == SESSION_LIVE:
+        return config.LIVE_DIR / f"{session.camera_id}.jpg"
+    return config.LIVE_DIR / f"session_{session.id}.jpg"
+
+
+# ---------- runner ----------
+def runner_age() -> float | None:
+    return db.service_age_s()
+
+
+def runner_running() -> bool:
+    age = runner_age()
+    return age is not None and age < config.SERVICE_SILENT_S
+
+
+def start_runner() -> None:
+    flags = 0
+    if sys.platform == "win32":  # keeps running when the browser and this web app are closed
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        [sys.executable, str(BASE_DIR / "service.py")],
+        cwd=BASE_DIR,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        age = runner_age()
+        if age is not None and age < 5:
+            notify("success", "Monitoring started. It keeps running when you close the browser.")
+            return
+        time.sleep(0.5)
+    notify("error", f"Monitoring did not start. Details are in {config.SERVICE_LOG}.")
+
+
+def stop_runner() -> None:
+    db.request_service_stop()
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if runner_age() is None:
+            notify("success", "Monitoring stopped. Results are saved; a video being analysed is marked interrupted.")
+            return
+        time.sleep(0.5)
+    notify("warning", "Monitoring has not confirmed the stop yet. Check again in a moment.")
+
+
+st.subheader("Monitoring service")
+age = runner_age()
+running = runner_running()
+state_col, button_col = st.columns([4, 1])
+if running:
+    state_col.success("Monitoring is running: live cameras that are switched on and uploaded videos are analysed.")
+    if button_col.button("Stop monitoring", width="stretch"):
+        with st.spinner("Saving results and stopping..."):
+            stop_runner()
+        st.rerun()
+else:
+    state_col.info(
+        "Monitoring is stopped. Start it to analyse live cameras and uploaded videos."
+        if age is None
+        else "Monitoring ended unexpectedly. Results up to its last save are kept."
+    )
+    if button_col.button("Start monitoring", type="primary", width="stretch"):
+        with st.spinner("Starting..."):
+            start_runner()
+        st.rerun()
+
+
+# ---------- live cameras ----------
+@st.fragment(run_every=3)
+def live_cameras() -> None:
+    cameras = [camera for camera in db.load_cameras() if camera.source]
+    if not cameras:
+        st.caption("No live cameras. Add one on the Cameras page.")
+        return
+    is_running = runner_running()
+    statuses = db.load_status() if is_running else {}
+    columns = st.columns(2)
+    for index, camera in enumerate(cameras):
+        with columns[index % 2].container(border=True):
+            title_col, toggle_col = st.columns([3, 1])
+            title_col.markdown(f"**{camera.name}**")
+            if camera.enabled:
+                if toggle_col.button("Stop camera", key=f"cam_stop_{camera.camera_id}", width="stretch"):
+                    db.set_camera_enabled(camera.camera_id, False)
+                    st.rerun()
+            elif toggle_col.button("Start camera", key=f"cam_start_{camera.camera_id}", type="primary", width="stretch"):
+                db.set_camera_enabled(camera.camera_id, True)
+                st.rerun()
+            if not camera.enabled:
+                st.caption("Not monitored.")
+                continue
+            if not is_running:
+                st.caption("Switched on. Start monitoring above to analyse it.")
+                continue
+            status = statuses.get(camera.camera_id)
+            if status is None:
+                st.caption("Connecting...")
+                continue
+            if status["state"] != ONLINE:
+                (st.error if status["state"] == OFFLINE else st.info)(status["message"] or "Connecting...")
+                continue
+            try:
+                st.image((config.LIVE_DIR / f"{camera.camera_id}.jpg").read_bytes(), width="stretch")
+            except OSError:
+                st.caption("The first picture is on its way.")
+            st.caption(f"{status['people']} people · {status['fps']:.1f} pictures analysed per second")
+            if status["message"]:
+                st.warning(status["message"])
+            if 0 < status["fps"] < config.LIVE_MIN_FPS:
+                st.warning("Too slow to judge movement reliably. Use fewer cameras or a faster PC.")
+
+
+st.subheader("Live cameras")
+st.caption("A camera's zones and assigned workers are copied when its session starts. Saving a zone change "
+           "starts a new session within a few seconds.")
+live_cameras()
+
+
+# ---------- upload ----------
+st.subheader("Analyse a video")
+all_cameras = db.all_cameras()
+if not all_cameras:
+    st.caption("Add a camera on the Cameras page first: its zones are used for the video.")
+else:
+    with st.form(f"upload_{state.monitor_upload_version}", border=True):
+        uploaded = st.file_uploader("Video file", type=VIDEO_TYPES)
+        camera_col, step_col = st.columns([2, 1])
+        camera_names = {camera.name: camera for camera in all_cameras}
+        camera_name = camera_col.selectbox(
+            "Camera whose zones apply", list(camera_names),
+            help="The video is analysed with this camera's zones and assigned workers, as they are now.",
+        )
+        frame_step = step_col.number_input(
+            "Analyse every Nth frame", min_value=1, max_value=10, value=1,
+            help="1 analyses every frame (most accurate). 2 or 3 is faster on a slow PC.",
+        )
+        known = st.checkbox("I know when this video was recorded")
+        date_col, time_col = st.columns(2)
+        recorded_date = date_col.date_input("Recording date", value=datetime.now().date())
+        recorded_time = time_col.time_input("Time of the first frame", value=datetime.now().time().replace(microsecond=0),
+                                            step=60)
+        st.caption("Without a recording time, results show video time (for example 0:12:31.4) instead of the time of day.")
+        submitted = st.form_submit_button("Add to the queue", type="primary")
+    if submitted:
+        if uploaded is None:
+            st.error("Choose a video file first.")
+        else:
+            config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(uploaded.name).name).strip("._") or "video"
+            target = config.UPLOAD_DIR / f"{datetime.now():%Y%m%d_%H%M%S}_{safe_name}"
+            try:
+                target.write_bytes(uploaded.getbuffer())
+                session_id = db.create_video_session(
+                    camera_names[camera_name].camera_id, uploaded.name, str(target), int(frame_step),
+                    datetime.combine(recorded_date, recorded_time) if known else None,
+                )
+            except (OSError, sqlite3.Error, SessionError) as exc:
+                target.unlink(missing_ok=True)
+                st.error(f"Could not add the video: {exc}")
+            else:
+                state.monitor_selected = session_id
+                state.monitor_upload_version += 1
+                notify("success", f"Added {uploaded.name} as session #{session_id}."
+                       + ("" if running else " Start monitoring to analyse it."))
+                st.rerun()
+
+
+# ---------- sessions ----------
+st.subheader("Sessions")
+sessions = db.list_sessions(limit=SESSION_LIST_LIMIT)
+if not sessions:
+    st.caption("No sessions yet. Start a live camera or add a video.")
+    st.stop()
+
+st.dataframe(
+    pd.DataFrame(
+        [
+            {
+                "Session": f"#{s.id}",
+                "Camera": s.camera_name,
+                "Source": "Live" if s.kind == SESSION_LIVE else s.source_label,
+                "Status": STATUS_LABELS.get(s.status, s.status),
+                "Started": session_start(s),
+                "Analysed": progress_text(s),
+            }
+            for s in sessions
+        ]
+    ),
+    hide_index=True,
+    width="stretch",
+)
+if len(sessions) == SESSION_LIST_LIMIT:
+    st.caption(f"Showing the newest {SESSION_LIST_LIMIT} sessions.")
+
+ids = [s.id for s in sessions]
+if state.monitor_selected not in ids:
+    state.monitor_selected = ids[0]
+by_id = {s.id: s for s in sessions}
+chosen = st.selectbox(
+    "Open session", ids, index=ids.index(state.monitor_selected),
+    format_func=lambda i: session_label(by_id[i]), key=f"monitor_pick_{state.monitor_selected}",
+)
+state.monitor_selected = chosen
+
+
+def people_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
+    """One row per tracked person: visible time, time in each zone, entries, exits and posture."""
+    now_s = session.processed_until_s
+    zone_names = list(dict.fromkeys(v["zone_name"] for v in facts["visits"]))
+    rows: dict[int, dict] = {}
+
+    def row(track_id: int) -> dict:
+        return rows.setdefault(track_id, {"visible": 0.0, "zones": dict.fromkeys(zone_names, 0.0),
+                                          "entries": 0, "exits": 0, **{key: 0.0 for key, _ in POSTURES}})
+
+    for track in facts["tracks"]:
+        row(track["track_id"]).update(first=track["first_s"], last=track["last_s"])
+    for period in facts["visible"]:
+        row(period["track_id"])["visible"] += period["end_s"] - period["start_s"]
+    for visit in facts["visits"]:
+        r = row(visit["track_id"])
+        end = visit["exit_s"] if visit["exit_s"] is not None else now_s
+        r["zones"][visit["zone_name"]] += max(0.0, end - visit["entry_s"])
+        r["entries"] += 1
+        r["exits"] += visit["end_reason"] == END_LEFT
+    for period in facts["postures"]:
+        r = row(period["track_id"])
+        if period["posture"] in r:
+            r[period["posture"]] += period["end_s"] - period["start_s"]
+
+    table = []
+    for track_id in sorted(rows):
+        r = rows[track_id]
+        line = {
+            "Person": f"Person {track_id}",
+            "First seen": moment(session, r.get("first")),
+            "Last seen": moment(session, r.get("last")),
+            "Visible": duration(r["visible"]),
+        }
+        line.update({f"In {name}": duration(r["zones"][name]) for name in zone_names})
+        line.update({"Entries": r["entries"], "Exits": r["exits"]})
+        line.update({label: duration(r[key]) for key, label in POSTURES})
+        table.append(line)
+    return pd.DataFrame(table)
+
+
+def visits_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "Person": f"Person {v['track_id']}",
+                "Zone": v["zone_name"],
+                "Entered": moment(session, v["entry_s"]),
+                "How": "first seen inside" if v["entry_kind"] == ENTRY_FIRST_SEEN_INSIDE else "walked in",
+                "Left": moment(session, v["exit_s"]),
+                "Ended": END_LABELS.get(v["end_reason"], "still inside" if v["exit_s"] is None else v["end_reason"] or ""),
+                "Stay": duration((v["exit_s"] if v["exit_s"] is not None else session.processed_until_s) - v["entry_s"]),
+            }
+            for v in facts["visits"]
+        ]
+    )
+
+
+def act(session_id: int, request: str) -> None:
+    try:
+        db.request_session(session_id, request)
+    except SessionError as exc:
+        notify("error", str(exc))
+
+
+@st.fragment(run_every=3)
+def session_view(session_id: int) -> None:
+    session = db.get_session(session_id)
+    if session is None:
+        st.info("This session was deleted.")
+        return
+    with st.container(border=True):
+        head_col, *button_cols = st.columns([3, 1, 1])
+        head_col.markdown(f"**{session_label(session)}**")
+        if session.status == SESSION_RUNNING and session.kind != SESSION_LIVE:
+            if button_cols[0].button("Pause", key=f"pause_{session.id}", width="stretch"):
+                act(session.id, REQUEST_PAUSE)
+                st.rerun()
+        if session.status == SESSION_PAUSED:
+            if button_cols[0].button("Resume", key=f"resume_{session.id}", type="primary", width="stretch"):
+                act(session.id, REQUEST_RESUME)
+                st.rerun()
+        if session.status not in SESSION_FINAL:
+            if button_cols[1].button("Stop", key=f"stop_{session.id}", width="stretch",
+                                     help="Ends the session and keeps its results. Stopping a live session "
+                                          "also stops monitoring that camera."):
+                act(session.id, REQUEST_STOP)
+                st.rerun(scope="app")
+        if session.requested_state:
+            st.caption(f"Waiting for the runner to {session.requested_state} this session...")
+
+        details = [f"Started {session_start(session)}", f"Analysed {progress_text(session)}"]
+        if session.status in (SESSION_RUNNING, SESSION_PAUSED):
+            details.append(f"{session.people} people in view")
+            if session.analysis_fps:
+                details.append(f"{session.analysis_fps:.1f} pictures per second")
+        if session.ended_at:
+            details.append(f"ended {local_time(session.ended_at)}")
+        st.caption(" · ".join(details))
+        if session.kind != SESSION_LIVE and session.duration_s:
+            st.progress(min(1.0, session.processed_until_s / session.duration_s))
+        if not session.wall_clock_known:
+            st.caption("No recording time was given, so times are video time.")
+        if session.error:
+            st.error(session.error)
+        if session.status == SESSION_QUEUED:
+            st.info("Waiting for its turn." + ("" if runner_running() else " Start monitoring to analyse it."))
+        if session.status == "interrupted":
+            st.warning("Monitoring stopped while this session was open. Its results up to then are kept; "
+                       "add the video again to analyse all of it.")
+
+        zones = db.session_zones(session.id)
+        if session.status != SESSION_QUEUED:
+            st.caption("Zones used: " + (", ".join(zone.name for zone in zones) if zones else "none"))
+
+        picture = session_picture(session)
+        if session.status in (SESSION_RUNNING, SESSION_PAUSED) or (session.kind != SESSION_LIVE and picture.exists()):
+            try:
+                st.image(picture.read_bytes(), width=720,
+                         caption="Labelled picture" + (" (last analysed)" if session.status in SESSION_FINAL else ""))
+            except OSError:
+                st.caption("The first picture is on its way.")
+
+        facts = db.session_facts(session.id)
+        if facts["tracks"]:
+            st.markdown("**People seen**")
+            st.dataframe(people_table(session, facts), hide_index=True, width="stretch")
+            st.caption("Visible: time the person was actually in view. People are numbered per session; "
+                       "the same person can get a new number after being hidden.")
+            if facts["visits"]:
+                with st.expander(f"Zone visits ({len(facts['visits'])})"):
+                    st.dataframe(visits_table(session, facts), hide_index=True, width="stretch")
+        elif session.status != SESSION_QUEUED:
+            st.caption("Nobody seen yet.")
+
+        if session.status in SESSION_FINAL or session.status == SESSION_QUEUED:
+            with st.expander("Delete this session"):
+                st.warning("Deletes the session and everything recorded for it"
+                           + (", and the uploaded video file." if session.video_path else "."))
+                sure = st.checkbox("Yes, delete it", key=f"delete_sure_{session.id}")
+                if st.button("Delete session", key=f"delete_{session.id}", disabled=not sure):
+                    try:
+                        path = db.delete_session(session.id)
+                    except SessionError as exc:
+                        st.error(str(exc))
+                    else:
+                        if path and Path(path).resolve().parent == config.UPLOAD_DIR.resolve():
+                            Path(path).unlink(missing_ok=True)
+                        if session.kind != SESSION_LIVE:
+                            picture.unlink(missing_ok=True)
+                        state.monitor_selected = None
+                        notify("success", f"Deleted session #{session.id}.")
+                        st.rerun(scope="app")
+
+
+session_view(chosen)

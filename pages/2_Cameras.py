@@ -1,11 +1,10 @@
-"""AI Sentinel: live cameras and the background service."""
+"""AI Sentinel: cameras. Add, test, edit or remove camera connections. Starting monitoring and the
+live pictures are on the Monitoring page."""
 
 from __future__ import annotations
 
 import sqlite3
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 import cv2
@@ -16,8 +15,6 @@ sys.path.insert(0, str(BASE_DIR))
 
 from sentinel import config
 from sentinel.vision.cameras import (
-    OFFLINE,
-    ONLINE,
     Camera,
     CameraError,
     check_source,
@@ -46,99 +43,10 @@ def notify(level: str, text: str) -> None:
     st.session_state.camera_notice = (level, text)
 
 
-# ---------- Service ----------
-def start_service() -> None:
-    flags = 0
-    if sys.platform == "win32":  # keeps running when the browser and this web app are closed
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen(
-        [sys.executable, str(BASE_DIR / "service.py")],
-        cwd=BASE_DIR,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-    )
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline:
-        age = db.service_age_s()
-        if age is not None and age < 5:
-            notify("success", "Monitoring started. It keeps running when you close the browser.")
-            return
-        time.sleep(0.5)
-    notify("error", f"Monitoring did not start. Details are in {config.SERVICE_LOG}.")
-
-
-def stop_service() -> None:
-    db.request_service_stop()
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline:
-        if db.service_age_s() is None:
-            notify("success", "Monitoring stopped.")
-            return
-        time.sleep(0.5)
-    notify("warning", "Monitoring has not confirmed the stop yet. Check again in a moment.")
-
-
-@st.fragment(run_every=3)
-def live_view() -> None:
-    age = db.service_age_s()
-    running = age is not None and age < config.SERVICE_SILENT_S
-    state_col, button_col = st.columns([4, 1])
-    if running:
-        state_col.success("Monitoring is running.")
-        if button_col.button("Stop monitoring", use_container_width=True):
-            with st.spinner("Saving results and stopping..."):
-                stop_service()
-            st.rerun()
-    else:
-        state_col.info(
-            "Monitoring is stopped."
-            if age is None
-            else "Monitoring ended unexpectedly. Results up to its last save are kept."
-        )
-        if button_col.button(
-            "Start monitoring", type="primary", use_container_width=True, disabled=not db.load_cameras()
-        ):
-            with st.spinner("Starting..."):
-                start_service()
-            st.rerun()
-
-    cameras = db.load_cameras()
-    if not cameras:
-        st.caption("No cameras yet. Add one below.")
-        return
-    statuses = db.load_status() if running else {}
-    columns = st.columns(2)
-    for index, camera in enumerate(cameras):
-        with columns[index % 2].container(border=True):
-            st.markdown(f"**{camera.name}**")
-            status = statuses.get(camera.camera_id)
-            if not camera.enabled:
-                st.caption("Switched off.")
-                continue
-            if status is None:
-                st.caption("Connecting..." if running else "Not monitored.")
-                continue
-            if status["state"] != ONLINE:
-                (st.error if status["state"] == OFFLINE else st.info)(status["message"] or "Connecting...")
-                continue
-            picture = config.LIVE_DIR / f"{camera.camera_id}.jpg"
-            try:
-                st.image(picture.read_bytes(), use_container_width=True)
-            except OSError:
-                st.caption("The first picture is on its way.")
-            st.caption(f"{status['people']} people · {status['fps']:.1f} pictures analysed per second")
-            if status["message"]:
-                st.warning(status["message"])
-            if 0 < status["fps"] < config.LIVE_MIN_FPS:
-                st.warning("Too slow to judge movement reliably. Use fewer cameras or a faster PC.")
-
-
-live_view()
+st.caption("Start and stop monitoring, and see the live pictures, on the Monitoring page. Changes saved "
+           "here reach a running camera within a few seconds.")
 
 # ---------- Add or edit ----------
-st.divider()
 st.subheader("Add or edit a camera")
 cameras = {camera.name: camera for camera in db.all_cameras()}
 version = st.session_state.get("camera_version", 0)
@@ -185,7 +93,10 @@ if not uploads_only:
         placeholder="Leave empty to keep the saved one" if existing and existing.password_encrypted else "",
         help="Encrypted by Windows and stored only on this PC. A separate view-only camera user is safest.",
     )
-    enabled = st.checkbox("Monitor this camera", value=existing.enabled if existing else True, key=f"enabled_{key}")
+    enabled = st.checkbox(
+        "Monitor this camera", value=existing.enabled if existing else True, key=f"enabled_{key}",
+        help="Can also be switched on and off on the Monitoring page.",
+    )
 else:
     source = username = password = ""
     enabled = False
