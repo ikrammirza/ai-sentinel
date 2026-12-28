@@ -1,9 +1,10 @@
-"""AI Sentinel: workers."""
+"""AI Sentinel: workers. Add, edit, archive, restore and delete one worker at a time."""
 
 from __future__ import annotations
 
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +13,8 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sentinel import config
-from sentinel.storage.database import Database
+from sentinel.storage.database import WORKER_CODE_MAX, WORKER_NAME_MAX, Database, Worker, WorkerError
+from sentinel.storage.migrate import V2
 from sentinel.ui.theme import CUSTOM_CSS
 
 st.set_page_config(page_title="AI Sentinel: Workers", page_icon="🛡️", layout="wide")
@@ -21,69 +23,135 @@ st.title("Workers")
 
 db = Database(config.DB_PATH)
 
-if st.session_state.get("setup_notice"):
-    st.success(st.session_state.setup_notice)
-    st.session_state.setup_notice = None
-if st.session_state.get("setup_error"):
-    st.error(st.session_state.setup_error)
-    st.session_state.setup_error = None
+if db.schema_version() < V2:
+    st.warning(
+        "This page needs the updated database layout. Stop the app and the camera service, then run "
+        "this command in the project folder:"
+    )
+    st.code(f'python -m sentinel.storage.migrate "{config.DB_PATH}" --confirm-real', language="bash")
+    st.caption("The command backs up the database first and keeps all workers, cameras, zones and history.")
+    st.stop()
+
+state = st.session_state
+state.setdefault("workers_version", 0)  # changing widget keys clears the forms after a change
+state.setdefault("workers_selected", None)
+if state.get("workers_notice"):
+    st.success(state.workers_notice)
+    state.workers_notice = None
+version = state.workers_version
 
 
-def saved(message: str) -> None:
-    """Show the message after a rerun that reloads the tables from the database."""
-    st.session_state.setup_notice = message
-    st.session_state.setup_version = st.session_state.get("setup_version", 0) + 1
+def changed(message: str, select: int | None) -> None:
+    """Show the message after a rerun that reloads everything from the database."""
+    state.workers_notice = message
+    state.workers_selected = select
+    state.workers_version += 1
     st.rerun()
 
 
-def text(value) -> str:
-    return "" if value is None or pd.isna(value) else str(value).strip()
+def attempt(action) -> bool:
+    """Run a storage call. A refused change shows a plain message and returns False."""
+    try:
+        action()
+    except WorkerError as exc:
+        st.error(str(exc))
+        return False
+    except sqlite3.Error as exc:
+        st.error(f"Could not save the change: {exc}. Try again in a moment; if it keeps failing, restart the app.")
+        return False
+    return True
 
 
-def row_id(value) -> int:
-    return 0 if value is None or pd.isna(value) else int(value)
+def local_time(value: str | None) -> str:
+    if not value:
+        return "not recorded"
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def duplicates(names: list[str]) -> bool:
-    return len({name.lower() for name in names}) < len(names)
+def label(worker: Worker) -> str:
+    return f"{worker.name} ({worker.code})" + ("" if worker.active else " · archived")
 
 
-version = st.session_state.get("setup_version", 0)  # new widget keys discard saved edits
-workers = db.load_workers()
+# ---------- list ----------
+show_archived = st.toggle("Show archived workers", key="workers_show_archived")
+workers = db.list_workers(include_archived=show_archived)
+if workers:
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Name": w.name,
+                    "Worker ID": w.code,
+                    "Status": "Active" if w.active else "Archived",
+                    "Added": local_time(w.created_at),
+                    "Last changed": local_time(w.updated_at),
+                }
+                for w in workers
+            ]
+        ),
+        hide_index=True,
+        width="stretch",
+    )
+elif show_archived or not db.list_workers(include_archived=True):
+    st.info("No workers yet. Add the first one below.")
+else:
+    st.info("Every worker is archived. Turn on **Show archived workers** to see or restore them.")
 
-# ---------- Workers ----------
-st.caption("Add a worker in the empty last row. Every worker needs a unique name and a unique employee code.")
-edited = st.data_editor(
-    pd.DataFrame(workers, columns=["id", "name", "code"]).astype({"name": "string", "code": "string"}),
-    column_config={
-        "id": None,
-        "name": st.column_config.TextColumn("Name", required=True),
-        "code": st.column_config.TextColumn("Employee code", required=True),
-    },
-    num_rows="dynamic",
-    hide_index=True,
-    use_container_width=True,
-    key=f"workers_{version}",
-)
-if st.button("Save workers", type="primary"):
-    rows = [
-        {"id": row_id(r["id"]), "name": text(r["name"]), "code": text(r["code"])}
-        for r in edited.to_dict("records")
-    ]
-    rows = [row for row in rows if row["name"] or row["id"]]
-    if any(not row["name"] for row in rows):
-        st.error("Every worker needs a name.")
-    elif duplicates([row["name"] for row in rows]):
-        st.error("Two workers have the same name. Add an initial or number to tell them apart.")
-    elif any(not row["code"] for row in rows):
-        missing = ", ".join(row["name"] for row in rows if not row["code"])
-        st.error(f"Every worker needs an employee code. Missing for: {missing}.")
-    elif duplicates([row["code"] for row in rows]):
-        st.error("Two workers have the same employee code. Each code must be unique.")
+left, right = st.columns(2, gap="large")
+
+# ---------- add ----------
+with left:
+    st.subheader("Add a worker")
+    with st.form(f"workers_add_{version}"):
+        new_name = st.text_input("Name", max_chars=WORKER_NAME_MAX)
+        new_code = st.text_input("Worker ID (employee code)", max_chars=WORKER_CODE_MAX)
+        if st.form_submit_button("Add worker", type="primary"):
+            added: list[int] = []
+            if attempt(lambda: added.append(db.add_worker(new_name, new_code))):
+                changed(f"Added {' '.join(new_name.split())} ({new_code.strip()}).", added[0])
+
+# ---------- selected worker ----------
+with right:
+    st.subheader("Edit a worker")
+    if not workers:
+        st.caption("Workers you add appear here.")
     else:
-        try:
-            db.save_workers(rows)
-        except sqlite3.Error as exc:
-            st.error(f"Could not save the workers: {exc}")
+        ids = [w.id for w in workers]
+        by_id = {w.id: w for w in workers}
+        start = ids.index(state.workers_selected) if state.workers_selected in ids else 0
+        picked = st.selectbox(
+            "Worker", ids, index=start, format_func=lambda i: label(by_id[i]), key=f"workers_pick_{version}"
+        )
+        state.workers_selected = picked
+        worker = db.get_worker(picked)
+        if worker is None:
+            st.warning("This worker no longer exists. It may have been deleted in another window.")
         else:
-            saved(f"Saved {len(rows)} workers.")
+            if not show_archived:
+                st.caption("To restore an archived worker, turn on **Show archived workers**.")
+            with st.form(f"workers_edit_{version}_{worker.id}"):
+                name = st.text_input("Name", value=worker.name, max_chars=WORKER_NAME_MAX)
+                code = st.text_input("Worker ID (employee code)", value=worker.code, max_chars=WORKER_CODE_MAX)
+                if st.form_submit_button("Save changes", type="primary"):
+                    if attempt(lambda: db.update_worker(worker.id, name, code)):
+                        changed(f"Saved {' '.join(name.split())} ({code.strip()}).", worker.id)
+
+            if worker.active:
+                st.caption("Archiving keeps the worker's record and history, and hides them from the list.")
+                if st.button("Archive worker", key=f"workers_archive_{version}"):
+                    if attempt(lambda: db.set_worker_active(worker.id, False)):
+                        changed(f"Archived {worker.name} ({worker.code}). Turn on Show archived workers to restore them.", None)
+            elif st.button("Restore worker", key=f"workers_restore_{version}"):
+                if attempt(lambda: db.set_worker_active(worker.id, True)):
+                    changed(f"Restored {worker.name} ({worker.code}).", worker.id)
+
+            with st.expander("Delete this worker"):
+                st.warning(
+                    f"Deleting removes **{worker.name} ({worker.code})** permanently, and it cannot be undone. "
+                    "No other data is removed: workers have no zone assignments or identity records yet. "
+                    "To hide a worker but keep their record, archive them instead."
+                )
+                sure = st.checkbox(f"Yes, delete {worker.name}", key=f"workers_confirm_{version}_{worker.id}")
+                if st.button("Delete worker", type="primary", disabled=not sure, key=f"workers_delete_{version}"):
+                    if sure and attempt(lambda: db.delete_worker(worker.id)):
+                        changed(f"Deleted {worker.name} ({worker.code}).", None)

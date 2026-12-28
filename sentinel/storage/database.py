@@ -310,12 +310,6 @@ class Database:
         ]
 
     # ---------- workers ----------
-    @staticmethod
-    def _delete_missing(conn: sqlite3.Connection, table: str, kept_ids: list[int]) -> None:
-        for row in conn.execute(f"SELECT id FROM {table}").fetchall():
-            if row["id"] not in kept_ids:
-                conn.execute(f"DELETE FROM {table} WHERE id = ?", (row["id"],))
-
     def load_workers(self) -> list[dict]:
         with self._connect() as conn:
             return [dict(row) for row in conn.execute("SELECT id, name, code FROM workers ORDER BY name")]
@@ -375,22 +369,6 @@ class Database:
         with self._connect() as conn:
             _require_worker(conn, worker_id)
             conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
-
-    def save_workers(self, workers: list[dict]) -> None:
-        """Replace the worker list. Rows with an id are updated; missing workers are deleted."""
-        with self._connect() as conn:
-            self._delete_missing(conn, "workers", [w["id"] for w in workers if w["id"]])
-            # Free changed codes first, so two workers can swap codes even where codes are unique.
-            current = {row["id"]: row["code"] for row in conn.execute("SELECT id, code FROM workers")}
-            for worker in workers:
-                if worker["id"] and current.get(worker["id"]) != worker["code"].strip():
-                    conn.execute("UPDATE workers SET code = ? WHERE id = ?", (f"~pending~{worker['id']}", worker["id"]))
-            for worker in workers:
-                values = (worker["name"].strip(), worker["code"].strip())
-                if worker["id"]:
-                    conn.execute("UPDATE workers SET name = ?, code = ? WHERE id = ?", (*values, worker["id"]))
-                else:
-                    conn.execute("INSERT INTO workers (name, code) VALUES (?, ?)", values)
 
     # ---------- runs ----------
     def start_run(self, camera: str, video_name: str, recorded_at: datetime | None = None) -> int:
