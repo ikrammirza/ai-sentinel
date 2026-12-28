@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 
+from datetime import datetime, time
 from pathlib import Path
 
 import pandas as pd
@@ -108,10 +109,27 @@ def shift_row(shift: Shift) -> list:
     return [shift.shift_id, shift.name, shift.start, shift.end, *times, *[None] * (4 - len(times))]
 
 
+def to_clock(value) -> time | None:
+    """The data editor hands back time cells as time objects or as strings such as "08:00:00"."""
+    if value is None or (not isinstance(value, time) and pd.isna(value)):
+        return None
+    if isinstance(value, datetime):
+        return value.time().replace(microsecond=0)
+    if isinstance(value, time):
+        return value.replace(microsecond=0)
+    try:
+        return time.fromisoformat(str(value).strip())
+    except ValueError:
+        try:
+            return pd.Timestamp(str(value).strip()).time().replace(microsecond=0)
+        except ValueError:
+            raise ValueError(f"'{value}' is not a time; use HH:MM.") from None
+
+
 def read_shift(row: dict) -> Shift:
     """Raises ValueError with a readable message when the row is incomplete."""
     name = text(row["name"])
-    clocks = {key: None if pd.isna(row[key]) else row[key] for key in SHIFT_COLUMNS[2:]}
+    clocks = {key: to_clock(row[key]) for key in SHIFT_COLUMNS[2:]}
     if not name:
         raise ValueError("Every shift needs a name.")
     if clocks["start"] is None or clocks["end"] is None:
