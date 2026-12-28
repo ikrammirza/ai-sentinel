@@ -485,8 +485,8 @@ class Database:
             conn.execute("UPDATE workers SET active = ? WHERE id = ? AND active <> ?", (int(active), worker_id, int(active)))
 
     def delete_worker(self, worker_id: int) -> None:
-        """Remove the worker. Nothing refers to workers yet (old crew assignments are in
-        legacy_assignments, without links), so no other data changes."""
+        """Remove the worker and their zone assignments (zone_workers). Old crew assignments are in
+        legacy_assignments, without links, so they stay."""
         with self._connect() as conn:
             _require_worker(conn, worker_id)
             conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))

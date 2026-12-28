@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sentinel import config
 from sentinel.storage.database import WORKER_CODE_MAX, WORKER_NAME_MAX, Database, Worker, WorkerError
-from sentinel.storage.migrate import V2
+from sentinel.storage.migrate import V2, V3
 from sentinel.ui.theme import CUSTOM_CSS
 
 st.set_page_config(page_title="AI Sentinel: Workers", page_icon="🛡️", layout="wide")
@@ -75,6 +75,8 @@ def label(worker: Worker) -> str:
 # ---------- list ----------
 show_archived = st.toggle("Show archived workers", key="workers_show_archived")
 workers = db.list_workers(include_archived=show_archived)
+has_zones = db.schema_version() >= V3  # zone assignments exist from database version 3 on
+zone_names = db.worker_zone_names() if has_zones else {}
 if workers:
     st.dataframe(
         pd.DataFrame(
@@ -83,6 +85,7 @@ if workers:
                     "Name": w.name,
                     "Worker ID": w.code,
                     "Status": "Active" if w.active else "Archived",
+                    "Assigned zones": ", ".join(zone_names.get(w.id, [])) or ("none" if has_zones else "—"),
                     "Added": local_time(w.created_at),
                     "Last changed": local_time(w.updated_at),
                 }
@@ -160,10 +163,16 @@ with right:
                         changed(f"Archived {worker.name} ({worker.code}). Turn on Show archived workers to restore them.", None)
 
             with st.expander("Delete this worker"):
+                assigned = zone_names.get(worker.id, [])
                 st.warning(
                     f"Deleting removes **{worker.name} ({worker.code})** permanently, and it cannot be undone. "
-                    "No other data is removed: workers have no zone assignments or identity records yet. "
-                    "To hide a worker but keep their record, archive them instead."
+                    + (
+                        f"Their assignment to {len(assigned)} zone(s) is removed too: {', '.join(assigned)}. "
+                        if assigned
+                        else "They are not assigned to any zone. "
+                    )
+                    + "No other data is removed: there are no identity records yet. "
+                    "To hide a worker but keep their record and assignments, archive them instead."
                 )
                 sure = st.checkbox(f"Yes, delete {worker.name}", key=f"workers_confirm_{version}_{worker.id}")
                 if st.button("Delete worker", type="primary", disabled=not sure, key=f"workers_delete_{version}"):
