@@ -10,7 +10,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from time import time as unix_time
 
@@ -519,35 +519,3 @@ class Database:
                     for h in hours or []
                 ],
             )
-
-    # ---------- reports ----------
-    def load_station_hours(self, first: date, last: date) -> list[dict]:
-        """Hourly station figures of all live cameras for shifts that began on first..last."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT c.name AS camera, h.zone_name AS station, h.shift_name AS shift, h.shift_date, "
-                "h.hour_start, h.work_type, h.crew_size, h.active_s, h.idle_s, h.unclear_s, h.away_s, "
-                "h.break_s, h.expected_s FROM station_hours h JOIN runs r ON r.id = h.run_id "
-                "JOIN cameras c ON c.id = r.camera_id WHERE h.shift_date BETWEEN ? AND ? "
-                "ORDER BY h.hour_start, c.name, h.zone_name",
-                (first.isoformat(), last.isoformat()),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def load_live_events(self, start: datetime, end: datetime) -> list[dict]:
-        """Alerts of the live cameras in start..end, newest first, with their clock time."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT c.name AS camera, r.recorded_at, e.event_type, e.zone_name AS zone, e.timestamp_s, "
-                "e.description, e.snapshot_path FROM events e JOIN runs r ON r.id = e.run_id "
-                "JOIN cameras c ON c.id = r.camera_id "
-                "WHERE r.video_name = ? AND r.recorded_at BETWEEN ? AND ?",
-                # A live run ends at midnight, so it started at most one day before its alerts.
-                (LIVE_RUN_NAME, (start - timedelta(days=1)).isoformat(), end.isoformat()),
-            ).fetchall()
-        events = []
-        for row in rows:
-            clock = datetime.fromisoformat(row["recorded_at"]) + timedelta(seconds=row["timestamp_s"])
-            if start <= clock <= end:
-                events.append({**dict(row), "clock": clock})
-        return sorted(events, key=lambda event: event["clock"], reverse=True)
