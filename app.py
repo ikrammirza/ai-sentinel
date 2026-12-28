@@ -72,7 +72,7 @@ from sentinel.vision.video import (
     save_uploaded_video,
     validate_video,
 )
-from sentinel.workforce import join_visits
+from sentinel.zones.rejoin import join_visits
 from sentinel.zones.analytics import summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent

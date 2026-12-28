@@ -39,7 +39,7 @@ from sentinel.vision.detector import MODEL_NAME, POSE_MODEL_NAME, load_model  # 
 from sentinel.zones.engine import EventEngine, ZoneDef  # noqa: E402
 from sentinel.monitoring.pipeline import process_video  # noqa: E402
 from sentinel.vision.video import get_video_metadata  # noqa: E402
-from sentinel.workforce import join_visits  # noqa: E402
+from sentinel.zones.rejoin import join_visits  # noqa: E402
 from sentinel.zones.analytics import summarize_zones  # noqa: E402
 
 BASELINE_DIR = ROOT / "tests" / "baseline"

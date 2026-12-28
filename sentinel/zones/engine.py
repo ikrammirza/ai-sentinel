@@ -164,7 +164,7 @@ class ZoneDef:
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
     zone_type: str = "restricted"
     # Former workstation settings. No rule uses them any more; they are kept so saved zones load
-    # and save unchanged. work_type is still read by workforce.split_presence().
+    # and save unchanged. work_type is still read by activity/work_rules.split_presence().
     inactive_limit_s: float = 0.0
     unattended_limit_s: float = 0.0
     work_type: str = config.DEFAULT_WORK_TYPE
