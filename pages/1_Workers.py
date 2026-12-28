@@ -118,16 +118,33 @@ with right:
     else:
         ids = [w.id for w in workers]
         by_id = {w.id: w for w in workers}
-        start = ids.index(state.workers_selected) if state.workers_selected in ids else 0
+        archived_ids = [w.id for w in workers if not w.active]
+        if state.workers_selected in ids:
+            start = ids.index(state.workers_selected)
+        elif show_archived and archived_ids:  # just switched on: start with an archived worker
+            start = ids.index(archived_ids[0])
+        else:
+            start = 0
+        if show_archived and archived_ids:
+            st.caption(f"{len(archived_ids)} archived worker(s) are marked **· archived** in this list.")
         picked = st.selectbox(
-            "Worker", ids, index=start, format_func=lambda i: label(by_id[i]), key=f"workers_pick_{version}"
+            "Worker",
+            ids,
+            index=start,
+            format_func=lambda i: label(by_id[i]),
+            key=f"workers_pick_{version}_{int(show_archived)}",  # a fresh list when the toggle changes
         )
         state.workers_selected = picked
         worker = db.get_worker(picked)
         if worker is None:
             st.warning("This worker no longer exists. It may have been deleted in another window.")
         else:
-            if not show_archived:
+            if not worker.active:
+                st.info(f"**{worker.name} ({worker.code})** is archived. Restore them to make them active again.")
+                if st.button("Restore worker", type="primary", key=f"workers_restore_{version}"):
+                    if attempt(lambda: db.set_worker_active(worker.id, True)):
+                        changed(f"Restored {worker.name} ({worker.code}). They are active again.", worker.id)
+            elif not show_archived:
                 st.caption("To restore an archived worker, turn on **Show archived workers**.")
             with st.form(f"workers_edit_{version}_{worker.id}"):
                 name = st.text_input("Name", value=worker.name, max_chars=WORKER_NAME_MAX)
@@ -141,9 +158,6 @@ with right:
                 if st.button("Archive worker", key=f"workers_archive_{version}"):
                     if attempt(lambda: db.set_worker_active(worker.id, False)):
                         changed(f"Archived {worker.name} ({worker.code}). Turn on Show archived workers to restore them.", None)
-            elif st.button("Restore worker", key=f"workers_restore_{version}"):
-                if attempt(lambda: db.set_worker_active(worker.id, True)):
-                    changed(f"Restored {worker.name} ({worker.code}).", worker.id)
 
             with st.expander("Delete this worker"):
                 st.warning(
