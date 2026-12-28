@@ -13,10 +13,10 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import config
-from database import Database
-from ui_theme import CUSTOM_CSS
-from workforce import Shift
+from sentinel import config
+from sentinel.storage.database import Database
+from sentinel.ui.theme import CUSTOM_CSS
+from sentinel.workforce import Shift
 
 st.set_page_config(page_title="AI Sentinel: Workers and Shifts", page_icon="🛡️", layout="wide")
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)

@@ -24,7 +24,7 @@ os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")  # FFmpeg messages can con
 import cv2
 import numpy as np
 
-import config
+from sentinel import config
 
 ONLINE = "online"
 CONNECTING = "connecting"

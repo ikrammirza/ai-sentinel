@@ -19,9 +19,9 @@ from datetime import datetime, time, timedelta
 
 import numpy as np
 
-import config
-from activity import HIDDEN, STILL, ActivityMonitor, MotionPeriod
-from event_engine import (
+from sentinel import config
+from sentinel.activity.posture import HIDDEN, STILL, ActivityMonitor, MotionPeriod
+from sentinel.zones.engine import (
     END_LOST,
     EVENT_INACTIVITY,
     EVENT_UNATTENDED,

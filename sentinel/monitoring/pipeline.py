@@ -14,12 +14,12 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from activity import ActivityMonitor
-from detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
-from event_engine import EventEngine, SecurityEvent
-from tracker import reset_tracking, track_objects
-from video_processor import VideoProcessingError
-from workforce import StationMonitor
+from sentinel.activity.posture import ActivityMonitor
+from sentinel.vision.detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
+from sentinel.zones.engine import EventEngine, SecurityEvent
+from sentinel.vision.tracker import reset_tracking, track_objects
+from sentinel.vision.video import VideoProcessingError
+from sentinel.workforce import StationMonitor
 
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO

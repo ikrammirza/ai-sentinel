@@ -14,10 +14,10 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from time import time as unix_time
 
-from activity import ActivitySegment
-from cameras import Camera
-from event_engine import SecurityEvent, ZoneVisitRecord
-from workforce import Shift, StationHour, StationStatus
+from sentinel.activity.posture import ActivitySegment
+from sentinel.vision.cameras import Camera
+from sentinel.zones.engine import SecurityEvent, ZoneVisitRecord
+from sentinel.workforce import Shift, StationHour, StationStatus
 
 RUN_RUNNING = "running"
 RUN_FINISHED = "finished"

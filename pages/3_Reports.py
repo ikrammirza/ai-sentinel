@@ -12,11 +12,11 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import config
-from database import Database
-from event_engine import EVENT_INACTIVITY, EVENT_UNATTENDED, EVENT_UNDERSTAFFED
-from reports import ALL_DAY, format_hours, format_share, summarize
-from ui_theme import CUSTOM_CSS
+from sentinel import config
+from sentinel.storage.database import Database
+from sentinel.zones.engine import EVENT_INACTIVITY, EVENT_UNATTENDED, EVENT_UNDERSTAFFED
+from sentinel.reporting.station_reports import ALL_DAY, format_hours, format_share, summarize
+from sentinel.ui.theme import CUSTOM_CSS
 
 # Checked for colour-blind separation and contrast on the app's dark background.
 TIME_COLORS = {"Active": "#3987e5", "Possibly idle": "#c98500", "Away": "#d55181", "Can't tell": "#6b7280"}

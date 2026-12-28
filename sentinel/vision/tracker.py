@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from detector import (
+from sentinel.vision.detector import (
     DEFAULT_CONFIDENCE,
     DEFAULT_IMGSZ,
     DEVICE,

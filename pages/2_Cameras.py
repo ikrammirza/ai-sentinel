@@ -15,8 +15,8 @@ import streamlit as st
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-import config
-from cameras import (
+from sentinel import config
+from sentinel.vision.cameras import (
     OFFLINE,
     ONLINE,
     Camera,
@@ -27,8 +27,8 @@ from cameras import (
     record_clip,
     split_credentials,
 )
-from database import Database
-from ui_theme import CUSTOM_CSS
+from sentinel.storage.database import Database
+from sentinel.ui.theme import CUSTOM_CSS
 
 NEW = "New camera"
 

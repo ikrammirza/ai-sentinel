@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent  # the project folder (this file is in sentinel/)
 
 # Where event snapshots are saved (one sub-folder per processing run).
 ALERT_DIR = BASE_DIR / "outputs" / "alerts"

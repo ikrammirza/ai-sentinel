@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-import config
-from event_engine import ZoneVisitRecord
+from sentinel import config
+from sentinel.zones.engine import ZoneVisitRecord
 
 STANDING = "standing"
 WALKING = "walking"

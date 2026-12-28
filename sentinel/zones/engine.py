@@ -23,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-import config
+from sentinel import config
 
 EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
 EVENT_EXIT = "RESTRICTED_AREA_EXIT"

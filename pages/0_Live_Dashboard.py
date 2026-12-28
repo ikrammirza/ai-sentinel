@@ -12,10 +12,10 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import config
-from cameras import ONLINE
-from database import Database
-from event_engine import (
+from sentinel import config
+from sentinel.vision.cameras import ONLINE
+from sentinel.storage.database import Database
+from sentinel.zones.engine import (
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_INACTIVITY,
@@ -23,8 +23,8 @@ from event_engine import (
     EVENT_UNATTENDED,
     EVENT_UNDERSTAFFED,
 )
-from ui_theme import CUSTOM_CSS
-from workforce import Schedule
+from sentinel.ui.theme import CUSTOM_CSS
+from sentinel.workforce import Schedule
 
 ALERT_NAMES = {
     EVENT_UNATTENDED: "Station empty",

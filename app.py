@@ -29,8 +29,8 @@ except ImportError:  # optional: the text-based polygon editor still works witho
     streamlit_image_coordinates = None
     HAS_CLICK_CANVAS = False
 
-import config
-from activity import (
+from sentinel import config
+from sentinel.activity.posture import (
     ACTIVITIES,
     SITTING,
     STANDING,
@@ -40,8 +40,8 @@ from activity import (
     summarize_people,
     summarize_zone_activity,
 )
-from database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
-from detector import (
+from sentinel.storage.database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
+from sentinel.vision.detector import (
     DEFAULT_CONFIDENCE,
     DEFAULT_IMGSZ,
     MODEL_NAME,
@@ -50,7 +50,7 @@ from detector import (
     load_model,
     summarize_detections,
 )
-from event_engine import (
+from sentinel.zones.engine import (
     END_LEFT,
     END_LOST,
     END_RUN,
@@ -71,9 +71,9 @@ from event_engine import (
     polygon_to_text,
     validate_polygon,
 )
-from pipeline import process_video
-from ui_theme import CUSTOM_CSS
-from video_processor import (
+from sentinel.monitoring.pipeline import process_video
+from sentinel.ui.theme import CUSTOM_CSS
+from sentinel.vision.video import (
     SUPPORTED_EXTENSIONS,
     VideoProcessingError,
     extract_first_frame,
@@ -81,8 +81,8 @@ from video_processor import (
     save_uploaded_video,
     validate_video,
 )
-from workforce import Schedule, StationMonitor, join_visits
-from zone_analytics import find_movements, summarize_movements, summarize_zones
+from sentinel.workforce import Schedule, StationMonitor, join_visits
+from sentinel.zones.analytics import find_movements, summarize_movements, summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
 VIDEOS_DIR = BASE_DIR / "videos"

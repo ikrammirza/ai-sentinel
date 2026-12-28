@@ -36,3 +36,6 @@ Thumbs.db
 # Python testing/cache
 .pytest_cache/
 .mypy_cache/
+
+# Regression results of the latest check (the baseline itself is tests/baseline/*.json)
+tests/baseline/current/

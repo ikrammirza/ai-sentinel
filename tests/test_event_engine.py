@@ -1,16 +1,19 @@
 """Offline logic check for event_engine.py (no video, model or Streamlit needed).
 
-Run from the project folder:  python test_event_engine.py
+Run from the project folder:  python tests/test_event_engine.py
 """
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from event_engine import (
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from sentinel.zones.engine import (  # noqa: E402
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_LOITERING,
