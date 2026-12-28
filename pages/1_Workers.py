@@ -52,13 +52,13 @@ version = st.session_state.get("setup_version", 0)  # new widget keys discard sa
 workers = db.load_workers()
 
 # ---------- Workers ----------
-st.caption("Add a worker in the empty last row. Removing a worker also removes their station assignments.")
+st.caption("Add a worker in the empty last row. Every worker needs a unique name and a unique employee code.")
 edited = st.data_editor(
     pd.DataFrame(workers, columns=["id", "name", "code"]).astype({"name": "string", "code": "string"}),
     column_config={
         "id": None,
         "name": st.column_config.TextColumn("Name", required=True),
-        "code": st.column_config.TextColumn("Employee code (optional)"),
+        "code": st.column_config.TextColumn("Employee code", required=True),
     },
     num_rows="dynamic",
     hide_index=True,
@@ -75,6 +75,11 @@ if st.button("Save workers", type="primary"):
         st.error("Every worker needs a name.")
     elif duplicates([row["name"] for row in rows]):
         st.error("Two workers have the same name. Add an initial or number to tell them apart.")
+    elif any(not row["code"] for row in rows):
+        missing = ", ".join(row["name"] for row in rows if not row["code"])
+        st.error(f"Every worker needs an employee code. Missing for: {missing}.")
+    elif duplicates([row["code"] for row in rows]):
+        st.error("Two workers have the same employee code. Each code must be unique.")
     else:
         try:
             db.save_workers(rows)
