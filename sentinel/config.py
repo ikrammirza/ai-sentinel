@@ -36,18 +36,17 @@ DB_PATH = BASE_DIR / "outputs" / "sentinel.db"
 DEFAULT_CAMERA = "Camera 1"
 
 # ---------- Zones ----------
-# Every zone type is measured (occupancy, time, movement). Only ALERT_ZONE_TYPES also raise
-# entry, exit and loitering alerts.
+# Every zone measures occupancy and time and raises entry and exit events. Zone types no longer
+# change behaviour; the values are still accepted so saved zones load and save unchanged.
 ZONE_TYPES: tuple[str, ...] = ("workstation", "walkway", "restricted", "hazard")
-ALERT_ZONE_TYPES: frozenset[str] = frozenset({"restricted", "hazard"})
-DEFAULT_ZONE_TYPE = "workstation"  # type given to zones added in the app
+DEFAULT_ZONE_TYPE = "workstation"  # type stored with zones added in the app
 
 # Zones loaded when the app starts (and by "Reset all zones to defaults").
 # Each zone needs a UNIQUE name. Colours are assigned automatically from ZONE_PALETTE_HEX.
 DEFAULT_ZONES: list[dict] = [
     {
-        "name": "Restricted Zone A",
-        "type": "restricted",
+        "name": "Zone 1",
+        "type": DEFAULT_ZONE_TYPE,
         "polygon": [(0.55, 0.40), (0.95, 0.40), (0.95, 0.95), (0.55, 0.95)],
         "loiter_threshold_s": 10.0,
     },
@@ -66,7 +65,7 @@ ZONE_PALETTE_HEX: list[str] = [
 ]
 
 # ---------- Event thresholds ----------
-# Default loitering threshold for newly added zones (video seconds of continuous presence).
+# Stored with new zones; loitering alerts were removed, so it no longer changes behaviour.
 LOITERING_THRESHOLD_S = 10.0
 
 # A person must be seen inside (or outside) a zone for this many consecutive PROCESSED

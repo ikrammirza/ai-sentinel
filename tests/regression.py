@@ -46,7 +46,7 @@ BASELINE_DIR = ROOT / "tests" / "baseline"
 VIDEOS = ROOT / "videos"
 
 # Zones that make every code path run on the sample videos: they overlap, and they cover a
-# workstation, a restricted area (entry, exit, loitering) and a walkway.
+# workstation, a former restricted area and a walkway (the types no longer change behaviour).
 ZONES = [
     {
         "name": "Bench",

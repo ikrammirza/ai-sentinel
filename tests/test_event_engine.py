@@ -17,10 +17,12 @@ from sentinel.zones.engine import (  # noqa: E402
     EVENT_ENTRY,
     EVENT_EXIT,
     EVENT_LOITERING,
+    EVENT_RESTRICTED_ENTRY,
     EventEngine,
     ZoneDef,
     hex_to_bgr,
 )
+from sentinel import config  # noqa: E402
 from sentinel.zones.geometry import ZoneConfigError, parse_polygon_text, point_in_polygon  # noqa: E402
 
 ZONE_A = [(0.5, 0.1), (0.9, 0.1), (0.9, 0.9), (0.5, 0.9)]  # right side of a 100x100 frame
@@ -95,13 +97,11 @@ def check_engine_validation(tmp):
     # No zones at all is allowed: the engine simply never raises events.
     engine = EventEngine([], snapshot_dir=tmp)
     assert run(engine, lambda i: [person(1, INSIDE)], 10) == []
-    assert engine.zone_status(1.0) == [] and engine.counts() == {
-        EVENT_ENTRY: 0, EVENT_EXIT: 0, EVENT_LOITERING: 0
-    }
+    assert engine.zone_status(1.0) == [] and engine.counts() == {EVENT_ENTRY: 0, EVENT_EXIT: 0}
 
 
 def check_full_visit_cycle(tmp):
-    """outside -> inside (loiter once) -> outside -> inside again -> track lost."""
+    """outside -> inside (long enough for the old loitering limit) -> outside -> inside again -> track lost."""
     def plan(i):
         if i < 5:
             return [person(1, OUTSIDE)]
@@ -117,14 +117,14 @@ def check_full_visit_cycle(tmp):
     events = run(engine, plan, 80)
 
     types = [e.event_type for e in events]
-    assert types == [EVENT_ENTRY, EVENT_LOITERING, EVENT_EXIT, EVENT_ENTRY, EVENT_EXIT], types
+    assert types == [EVENT_ENTRY, EVENT_EXIT, EVENT_ENTRY, EVENT_EXIT], types  # no loitering event
     assert all(e.track_id == 1 and e.zone_name == "Test Zone" for e in events)
-    for event, expected in zip(events, [0.5, 2.5, 3.5, 4.5, 4.9]):
+    for event, expected in zip(events, [0.5, 3.5, 4.5, 4.9]):
         assert abs(event.timestamp_s - expected) < 1e-6, (event.event_type, event.timestamp_s)
-    assert all(e.snapshot_path and Path(e.snapshot_path).is_file() for e in events[:4])
-    assert events[4].snapshot_path is None  # track lost: no snapshot
-    assert "not observed" in events[4].description
-    assert engine.counts() == {EVENT_ENTRY: 2, EVENT_EXIT: 2, EVENT_LOITERING: 1}
+    assert all(e.snapshot_path and Path(e.snapshot_path).is_file() for e in events[:3])
+    assert events[3].snapshot_path is None  # track lost: no snapshot
+    assert "not observed" in events[3].description
+    assert engine.counts() == {EVENT_ENTRY: 2, EVENT_EXIT: 2}
     assert engine.occupants_by_zone(8.0) == {"z1": []}
 
 
@@ -162,11 +162,11 @@ def check_empty_and_reset(tmp):
     run(engine, lambda i: [person(1, INSIDE)], 5)
     assert engine.events
     engine.reset()
-    assert engine.events == [] and engine.counts() == {EVENT_ENTRY: 0, EVENT_EXIT: 0, EVENT_LOITERING: 0}
+    assert engine.events == [] and engine.counts() == {EVENT_ENTRY: 0, EVENT_EXIT: 0}
 
 
 def check_two_zones_are_independent(tmp):
-    """One person walks middle -> zone A (loiters) -> middle -> zone B (loiters) -> leaves."""
+    """One person walks middle -> zone A -> middle -> zone B -> leaves."""
     def plan(i):
         if i < 5:
             return [person(1, MIDDLE)]
@@ -188,16 +188,14 @@ def check_two_zones_are_independent(tmp):
     summary = [(e.event_type, e.zone_name, round(e.timestamp_s, 1)) for e in events]
     assert summary == [
         (EVENT_ENTRY, "Zone A", 0.5),
-        (EVENT_LOITERING, "Zone A", 2.5),
         (EVENT_EXIT, "Zone A", 3.0),
         (EVENT_ENTRY, "Zone B", 3.5),
-        (EVENT_LOITERING, "Zone B", 4.5),
         (EVENT_EXIT, "Zone B", 5.4),
     ], summary
     assert all(e.track_id == 1 for e in events)  # the same ID in both zones
-    assert engine.counts("zA") == {EVENT_ENTRY: 1, EVENT_EXIT: 1, EVENT_LOITERING: 1}
-    assert engine.counts("zB") == {EVENT_ENTRY: 1, EVENT_EXIT: 1, EVENT_LOITERING: 1}
-    assert engine.counts() == {EVENT_ENTRY: 2, EVENT_EXIT: 2, EVENT_LOITERING: 2}
+    assert engine.counts("zA") == {EVENT_ENTRY: 1, EVENT_EXIT: 1}
+    assert engine.counts("zB") == {EVENT_ENTRY: 1, EVENT_EXIT: 1}
+    assert engine.counts() == {EVENT_ENTRY: 2, EVENT_EXIT: 2}
     assert [s["name"] for s in engine.zone_status(8.0)] == ["Zone A", "Zone B"]
 
 
@@ -221,6 +219,18 @@ def check_overlapping_zones_both_fire(tmp):
     assert all(e.event_type == EVENT_ENTRY and e.track_id == 5 for e in events)
 
 
+def check_every_zone_type_raises_events(tmp):
+    """Zone types no longer change behaviour: every zone raises entry and exit events with snapshots."""
+    assert (EVENT_ENTRY, EVENT_EXIT) == ("ZONE_ENTRY", "ZONE_EXIT")
+    for zone_type in config.ZONE_TYPES:
+        zone = ZoneDef("z1", "Zone", ZONE_A, zone_type=zone_type)
+        engine = EventEngine([zone], transition_frames=3, lost_timeout_s=1.05, snapshot_dir=tmp)
+        events = run(engine, lambda i: [person(1, OUTSIDE if i < 5 or i >= 15 else INSIDE)], 25)
+        assert [e.event_type for e in events] == [EVENT_ENTRY, EVENT_EXIT], (zone_type, events)
+        assert all(e.snapshot_path and Path(e.snapshot_path).is_file() for e in events), zone_type
+        assert not {EVENT_LOITERING, EVENT_RESTRICTED_ENTRY} & {e.event_type for e in events}
+
+
 if __name__ == "__main__":
     check_helpers()
     check_parsing()
@@ -233,4 +243,5 @@ if __name__ == "__main__":
         check_two_zones_are_independent(tmp_dir)
         check_zone_occupancy_is_separate(tmp_dir)
         check_overlapping_zones_both_fire(tmp_dir)
+        check_every_zone_type_raises_events(tmp_dir)
     print("All event engine checks passed.")

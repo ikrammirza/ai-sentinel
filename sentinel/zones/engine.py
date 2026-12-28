@@ -1,12 +1,12 @@
 """Event intelligence engine for AI Sentinel (multiple zones, alerting and non-alerting).
 
 Consumes tracked person detections (ByteTrack IDs and boxes from tracker.py) and raises
-entry/exit and loitering events for ANY number of independently configured zones. It contains
+entry and exit events for ANY number of independently configured zones. It contains
 no detector or tracker: one tracker feeds all zones, so a person keeps the same ID everywhere.
 
 Who is inside which zone, and the visit record of EVERY zone, are kept by zones/presence.py;
-polygon maths is in zones/geometry.py. This module turns presence changes into events (raised
-only for the zone types in config.ALERT_ZONE_TYPES), takes snapshots and draws the zones.
+polygon maths is in zones/geometry.py. This module turns presence changes into entry and exit
+events (for every zone), takes snapshots and draws the zones.
 
 All timing uses VIDEO timestamps passed in by the caller (frame_index / fps), never the
 wall-clock processing time. No Streamlit imports.
@@ -44,12 +44,15 @@ from sentinel.zones.presence import (  # END_* and ZoneVisitRecord are re-export
     ZoneVisitRecord,
 )
 
-EVENT_ENTRY = "RESTRICTED_AREA_ENTRY"
-EVENT_EXIT = "RESTRICTED_AREA_EXIT"
+EVENT_ENTRY = "ZONE_ENTRY"
+EVENT_EXIT = "ZONE_EXIT"
+EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT)
+# Legacy event types of removed features (restricted-zone alerts, loitering, workstation rules).
+# Nothing raises them any more; they are kept so that events already saved under these names can
+# still be labelled.
+EVENT_RESTRICTED_ENTRY = "RESTRICTED_AREA_ENTRY"
+EVENT_RESTRICTED_EXIT = "RESTRICTED_AREA_EXIT"
 EVENT_LOITERING = "LOITERING"
-EVENT_TYPES = (EVENT_ENTRY, EVENT_EXIT, EVENT_LOITERING)
-# Legacy event types of the removed workstation rules. Nothing raises them any more; they are kept
-# so that events already saved under these names can still be labelled.
 EVENT_INACTIVITY = "INACTIVITY"
 EVENT_UNATTENDED = "WORKSTATION_UNATTENDED"
 EVENT_UNDERSTAFFED = "WORKSTATION_UNDERSTAFFED"
@@ -161,6 +164,8 @@ class ZoneDef:
     name: str
     polygon_norm: list[tuple[float, float]]
     color_hex: str = "#FFC800"
+    # zone_type and loiter_threshold_s no longer change behaviour (every zone raises entry and exit
+    # events, and loitering was removed). They are kept so saved zones load and save unchanged.
     loiter_threshold_s: float = config.LOITERING_THRESHOLD_S
     zone_type: str = "restricted"
     # Former workstation settings. No rule uses them any more; they are kept so saved zones load
@@ -186,10 +191,6 @@ class ZoneDef:
             work_type=zone["work_type"],
             crew_size=zone["crew_size"],
         )
-
-    @property
-    def raises_alerts(self) -> bool:
-        return self.zone_type in config.ALERT_ZONE_TYPES
 
     @property
     def color_bgr(self) -> tuple[int, int, int]:
@@ -231,9 +232,8 @@ class SecurityEvent:
 # Engine
 # --------------------------------------------------------------------------------------
 class EventEngine:
-    """Raises RESTRICTED_AREA_ENTRY / RESTRICTED_AREA_EXIT / LOITERING events for people tracked
-    by ByteTrack, for any number of zones. Zones are independent: each has its own polygon,
-    loitering threshold, occupancy, durations and event counts. Zones may overlap."""
+    """Raises ZONE_ENTRY / ZONE_EXIT events for people tracked by ByteTrack, for every zone, and
+    keeps occupancy, durations and event counts per zone. Zones may overlap."""
 
     def __init__(
         self,
@@ -302,7 +302,6 @@ class EventEngine:
         """Forget all tracks and events (a new snapshot folder is used for the next run)."""
         self.events: list[SecurityEvent] = []
         self.presence = ZonePresence(self.zones, self.transition_frames, self.lost_timeout_s)
-        self._loitered: set[int] = set()  # visit numbers that already raised LOITERING
         self._counts: dict[str, dict[str, int]] = {
             zone.zone_id: {event_type: 0 for event_type in EVENT_TYPES} for zone in self.zones
         }
@@ -356,12 +355,9 @@ class EventEngine:
                     "name": zone.name,
                     "color_hex": zone.color_hex,
                     "zone_type": zone.zone_type,
-                    "raises_alerts": zone.raises_alerts,
-                    "threshold_s": zone.loiter_threshold_s,
                     "occupants": occupants[zone.zone_id],
                     "entries": entries[zone.zone_id],
                     "exits": exits[zone.zone_id],
-                    "loitering": counts[EVENT_LOITERING],
                 }
             )
         return status
@@ -408,8 +404,6 @@ class EventEngine:
         # Steps come in processing order, so events keep the order (and IDs) of a single pass.
         for step in self.presence.update(detections, t, width, height):
             zone, track_id = step.zone, step.track_id
-            if not zone.raises_alerts:
-                continue
             if step.change == ENTERED:
                 how = "entered" if step.seen_outside else "was first observed inside"
                 new_events.append(
@@ -436,30 +430,6 @@ class EventEngine:
                         f"{format_timestamp(step.at_s)}). The exit itself was not observed. "
                         f"Time inside before the track was lost: {step.dwell_s:.1f} s.",
                         None,  # the person is no longer in the frame, so no snapshot
-                    )
-                )
-                continue  # a lost track raises no loitering event
-
-            # Loitering: continuous time inside since the confirmed entry (one event per visit),
-            # measured against THIS zone's own threshold.
-            if (
-                step.inside
-                and step.entry_s is not None
-                and step.record is not None
-                and step.record.visit_no not in self._loitered
-                and (t - step.entry_s) >= zone.loiter_threshold_s
-            ):
-                self._loitered.add(step.record.visit_no)
-                new_events.append(
-                    self._make_event(
-                        EVENT_LOITERING,
-                        track_id,
-                        zone,
-                        t,
-                        f"Person ID {track_id} has stayed in '{zone.name}' for {t - step.entry_s:.1f} s "
-                        f"(threshold {zone.loiter_threshold_s:g} s, entered at "
-                        f"{format_timestamp(step.entry_s)}).",
-                        frame_bgr,
                     )
                 )
         return new_events

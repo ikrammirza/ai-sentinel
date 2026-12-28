@@ -47,6 +47,8 @@ from sentinel.zones.engine import (
     EVENT_EXIT,
     EVENT_INACTIVITY,
     EVENT_LOITERING,
+    EVENT_RESTRICTED_ENTRY,
+    EVENT_RESTRICTED_EXIT,
     EVENT_UNATTENDED,
     EVENT_UNDERSTAFFED,
     EventEngine,
@@ -100,9 +102,11 @@ STATUS_LABELS = {
 }
 
 EVENT_ICONS = {  # also covers legacy types that are no longer raised
-    EVENT_ENTRY: "🚨",
-    EVENT_LOITERING: "⏱️",
+    EVENT_ENTRY: "➡️",
     EVENT_EXIT: "🚪",
+    EVENT_RESTRICTED_ENTRY: "🚨",
+    EVENT_RESTRICTED_EXIT: "🚪",
+    EVENT_LOITERING: "⏱️",
     EVENT_INACTIVITY: "💤",
     EVENT_UNATTENDED: "🪑",
     EVENT_UNDERSTAFFED: "👥",
@@ -491,16 +495,11 @@ def format_zone_lines(zone_status: list[dict]) -> str:
     lines = []
     for zone in zone_status:
         inside = ", ".join(f"#{pid} ({secs:.1f} s)" for pid, secs in zone["occupants"]) or "nobody"
-        loitering = (
-            f' · loitering {zone["loitering"]} (limit {zone["threshold_s"]:g} s)'
-            if zone["raises_alerts"]
-            else ""
-        )
         lines.append(
             f'<span style="color:{zone["color_hex"]}; font-size:1.2em">●</span> '
-            f'<b>{html.escape(zone["name"])}</b> ({zone["zone_type"]}): '
+            f'<b>{html.escape(zone["name"])}</b>: '
             f'{len(zone["occupants"])} inside: {inside} · '
-            f'entries {zone["entries"]} · exits {zone["exits"]}{loitering}'
+            f'entries {zone["entries"]} · exits {zone["exits"]}'
         )
     return "<br>".join(lines)
 
@@ -518,8 +517,7 @@ def render_live_stats(ui: dict, stats: dict) -> None:
     ui["frames"].metric("Processed frames", f"{stats['processed']:,}")
 
     ui["inzone"].metric("People in zones", people_in_zones)
-    ui["entries"].metric("Restricted/hazard entries", event_counts.get(EVENT_ENTRY, 0))
-    ui["loiter"].metric("Loitering alerts", event_counts.get(EVENT_LOITERING, 0))
+    ui["entries"].metric("Zone entries", event_counts.get(EVENT_ENTRY, 0))
     ui["vtime"].metric("Video time", format_timestamp(stats.get("video_time_s", 0.0)))
 
     avg_ms = stats["infer_total_ms"] / stats["processed"] if stats["processed"] else 0.0
@@ -581,7 +579,6 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
                 [
                     {
                         "Zone": row["name"],
-                        "Type": row["zone_type"].capitalize(),
                         "Inside now": row["inside_now"],
                         "Peak inside": row["peak"],
                         "Visits": row["visits"],
@@ -611,7 +608,6 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
                     {
                         "Track ID": visit.ids_label,
                         "Zone": visit.zone_name,
-                        "Type": visit.zone_type.capitalize(),
                         "Entered": format_timestamp(visit.entry_s),
                         "Left": format_timestamp(visit.exit_s) if visit.exit_s is not None else "—",
                         "Duration (s)": round(visit.duration_s(now_s), 1),
@@ -767,14 +763,11 @@ def render_activity(container, engine, monitor, now_s: float, run_ended: bool = 
 
 
 def render_event_panel(container, engine, allow_download: bool = False) -> None:
-    """Show the latest alerts (with snapshots) and the full event history."""
+    """Show the latest zone events (with snapshots) and the full event history."""
     with container.container():
-        st.markdown("#### Security alerts & zone history")
+        st.markdown("#### Zone entries and exits")
         if engine is None or not engine.events:
-            st.caption(
-                "No security events yet. Events appear here when a tracked person enters "
-                "a restricted or hazard zone."
-            )
+            st.caption("No zone events yet. Events appear here when a tracked person enters or leaves a zone.")
             if engine is not None and engine.last_error:
                 st.warning(engine.last_error)
             return
@@ -1053,35 +1046,11 @@ with st.sidebar:
             selected_zone["name"] = name_input
             st.rerun()  # refresh the zone selector labels
 
-        selected_zone["type"] = st.selectbox(
-            "Zone type",
-            options=config.ZONE_TYPES,
-            index=config.ZONE_TYPES.index(selected_zone["type"]),
-            format_func=str.capitalize,
-            key=f"zone_type_{zone_id}",
-            disabled=is_running,
-            help="All zones measure occupancy, time and movement. Only restricted and hazard "
-            "zones raise alerts.",
-        )
-        raises_alerts = selected_zone["type"] in config.ALERT_ZONE_TYPES
-
         selected_zone["color"] = st.color_picker(
             "Zone colour",
             value=selected_zone["color"],
             key=f"zone_color_{zone_id}",
             disabled=is_running,
-        )
-        selected_zone["loiter_s"] = float(
-            st.number_input(
-                "Loitering threshold (seconds)",
-                min_value=1.0,
-                max_value=3600.0,
-                value=float(selected_zone["loiter_s"]),
-                step=1.0,
-                key=f"zone_loiter_{zone_id}",
-                disabled=is_running or not raises_alerts,
-                help="Continuous video time inside THIS zone before one LOITERING alert is raised.",
-            )
         )
 
         # Keep the polygon text box in sync with the clicked corners. This must happen BEFORE the
@@ -1118,11 +1087,7 @@ with st.sidebar:
             pd.DataFrame(
                 {
                     "Zone": [zone_labels[z["id"]] for z in zones],
-                    "Type": [z["type"].capitalize() for z in zones],
                     "Corners": [len(z["points"]) for z in zones],
-                    "Loiter (s)": [
-                        f"{z['loiter_s']:g}" if z["type"] in config.ALERT_ZONE_TYPES else "—" for z in zones
-                    ],
                     "Status": ["OK" if zone_polygon_problem(z) is None else "Incomplete" for z in zones],
                 }
             ),
@@ -1295,7 +1260,7 @@ progress_bar = st.progress(progress_value, text=f"Progress: {progress_value * 10
 
 frame_ph = st.empty()
 metric_cols = st.columns(6)
-event_cols = st.columns(4)
+event_cols = st.columns(3)
 ui = {
     "tracked": metric_cols[0].empty(),
     "total": metric_cols[1].empty(),
@@ -1305,8 +1270,7 @@ ui = {
     "frames": metric_cols[5].empty(),
     "inzone": event_cols[0].empty(),
     "entries": event_cols[1].empty(),
-    "loiter": event_cols[2].empty(),
-    "vtime": event_cols[3].empty(),
+    "vtime": event_cols[2].empty(),
     "summary": st.empty(),
     "zones": st.empty(),
     "alerts": st.empty(),
@@ -1349,13 +1313,8 @@ if det_state != "running":
                             [
                                 {
                                     "Zone": zone["name"],
-                                    "Type": zone["zone_type"].capitalize(),
                                     "Entries": zone["entries"],
                                     "Exits": zone["exits"],
-                                    "Loitering alerts": zone["loitering"],
-                                    "Loiter limit (s)": f"{zone['threshold_s']:g}"
-                                    if zone["raises_alerts"]
-                                    else "—",
                                     "Still inside at end": ", ".join(f"#{pid}" for pid, _ in zone["occupants"])
                                     or "—",
                                 }
