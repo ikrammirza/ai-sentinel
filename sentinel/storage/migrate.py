@@ -29,6 +29,18 @@ Version 3 (Phase 4 Step 2) gives zones a stable id so workers can be assigned to
 - zone_workers: new table of (zone, worker) assignments, removed with their zone or worker.
 The previous zones definition and triggers are kept in schema_backup. Rollback refuses while any
 worker is assigned to a zone (those assignments have nowhere to go in v2); restore the backup instead.
+
+Version 4 (Phase 4 Step 3a) stores monitoring sessions, for live cameras and uploaded videos alike:
+- sessions: one live connection period or one video run, with its status, progress and commands.
+- session_zones, session_zone_workers: the zones and their assigned workers as they were when the
+  session started, so editing zones later cannot change past results.
+- tracks, track_segments (periods a track was actually visible), zone_visits, posture_segments and
+  motion_segments: the facts the runner records, in session seconds.
+- runs, visits, events and activities move to legacy_* copies (recorded in legacy_catalog), like the
+  v2 legacy tables: nothing is deleted and nothing is attributed to workers.
+Rollback refuses once any session exists; restore the backup instead.
+Version 4 is not switched on yet (LATEST stays 3): the main page and the camera service still write
+runs, so the new runner (Step 3c) switches it on together with the code that uses these tables.
 """
 
 from __future__ import annotations
@@ -39,8 +51,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-V1, V2, V3 = 0, 2, 3  # the original database has no version number (user_version 0)
-LATEST = V3
+V1, V2, V3, V4 = 0, 2, 3, 4  # the original database has no version number (user_version 0)
+LATEST = V3  # becomes V4 in Step 3c, when the new runner uses the v4 tables
 
 LEGACY_TABLES = ("assignments", "shifts", "station_hours", "station_totals")  # children first
 WORK_PROFILES = {"machine": "machine_tending", "tools": "hands_on", "computer": "hands_on"}
@@ -400,21 +412,218 @@ def rollback_v3(conn: sqlite3.Connection) -> list[str]:
     return notes
 
 
-def upgrade(conn: sqlite3.Connection) -> list[str]:
-    """Apply every pending migration in order (each in its own transaction)."""
+_V4_LEGACY_TABLES = ("activities", "events", "visits", "runs")  # children first
+_V4_TABLES = (  # parents last, so dropping them in this order is safe
+    "motion_segments", "posture_segments", "zone_visits", "track_segments", "tracks",
+    "session_zone_workers", "session_zones", "sessions",
+)
+_V4_OBJECTS = f"""
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY,
+    camera_id INTEGER NOT NULL REFERENCES cameras(id),
+    kind TEXT NOT NULL CHECK (kind IN ('live', 'video')),
+    source_label TEXT NOT NULL,
+    video_path TEXT,
+    frame_step INTEGER NOT NULL DEFAULT 1 CHECK (frame_step >= 1),
+    created_at TEXT NOT NULL DEFAULT ({_NOW}),
+    started_at TEXT,
+    wall_clock_known INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'paused', 'finished', 'stopped', 'interrupted', 'failed')),
+    requested_state TEXT CHECK (requested_state IN ('pause', 'resume', 'stop')),
+    processed_until_s REAL NOT NULL DEFAULT 0,
+    duration_s REAL,
+    fps REAL,
+    frame_w INTEGER,
+    frame_h INTEGER,
+    error TEXT,
+    ended_at TEXT
+);
+CREATE INDEX sessions_by_camera ON sessions (camera_id, id);
+CREATE INDEX sessions_by_status ON sessions (status);
+CREATE TABLE session_zones (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    polygon TEXT NOT NULL,
+    color TEXT NOT NULL,
+    work_profile TEXT NOT NULL,
+    UNIQUE (session_id, position)
+);
+CREATE INDEX session_zones_by_zone ON session_zones (zone_id);
+CREATE TABLE session_zone_workers (
+    session_zone_id INTEGER NOT NULL REFERENCES session_zones(id) ON DELETE CASCADE,
+    worker_id INTEGER NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+    PRIMARY KEY (session_zone_id, worker_id)
+);
+CREATE INDEX session_zone_workers_by_worker ON session_zone_workers (worker_id);
+CREATE TABLE tracks (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL,
+    first_s REAL NOT NULL,
+    last_s REAL NOT NULL,
+    PRIMARY KEY (session_id, track_id)
+);
+CREATE TABLE track_segments (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seg_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    PRIMARY KEY (session_id, seg_no)
+);
+CREATE INDEX track_segments_by_track ON track_segments (session_id, track_id);
+CREATE TABLE zone_visits (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    visit_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    session_zone_id INTEGER NOT NULL REFERENCES session_zones(id) ON DELETE CASCADE,
+    entry_s REAL NOT NULL,
+    exit_s REAL,
+    entry_kind TEXT NOT NULL CHECK (entry_kind IN ('crossed', 'first_seen_inside')),
+    end_reason TEXT,
+    PRIMARY KEY (session_id, visit_no)
+);
+CREATE INDEX zone_visits_by_track ON zone_visits (session_id, track_id);
+CREATE INDEX zone_visits_by_zone ON zone_visits (session_zone_id);
+CREATE TABLE posture_segments (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seg_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    posture TEXT NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    PRIMARY KEY (session_id, seg_no)
+);
+CREATE INDEX posture_segments_by_track ON posture_segments (session_id, track_id);
+CREATE TABLE motion_segments (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seg_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    PRIMARY KEY (session_id, seg_no)
+);
+CREATE INDEX motion_segments_by_track ON motion_segments (session_id, track_id);
+"""
+
+
+def migrate_to_v4(conn: sqlite3.Connection) -> list[str]:
+    """Run inside one transaction. Returns notes for the operator."""
+    if version(conn) != V3:
+        raise MigrationError(f"Expected a v3 database (user_version {V3}), found user_version {version(conn)}")
+    if "legacy_catalog" not in _tables(conn):
+        raise MigrationError("legacy_catalog is missing; this database did not come through the v2 migration")
+    clashes = [t for t in _V4_TABLES + tuple(f"legacy_{t}" for t in _V4_LEGACY_TABLES) if t in _tables(conn)]
+    if clashes:
+        raise MigrationError(f"Tables already exist: {', '.join(clashes)}")
+    notes = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in _V4_LEGACY_TABLES:
+            if table in _tables(conn):
+                notes.append(_move_to_legacy(conn, table))
+        for statement in _split(_V4_OBJECTS):
+            conn.execute(statement)
+        notes.append("Added monitoring sessions and their tables (sessions, tracks, visits, posture, movement).")
+        conn.execute(f"PRAGMA user_version = {V4}")
+        _check_integrity(conn, "the migrated database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return notes
+
+
+def rollback_v4(conn: sqlite3.Connection) -> list[str]:
+    """Undo migrate_to_v4 inside one transaction. Refuses once any session exists."""
+    if version(conn) != V4:
+        raise MigrationError(f"Expected a v4 database (user_version {V4}), found user_version {version(conn)}")
+    sessions = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    if sessions:
+        raise MigrationError(
+            f"{sessions} monitoring session(s) exist and cannot be kept in v3. "
+            "Restore the backup made before the v4 migration instead."
+        )
+    entries = {
+        row["name"]: row
+        for row in conn.execute(
+            f"SELECT * FROM legacy_catalog WHERE name IN ({', '.join('?' * len(_V4_LEGACY_TABLES))})", _V4_LEGACY_TABLES
+        )
+    }
+    notes = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in _V4_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")  # their indexes go with them
+        for table in reversed(_V4_LEGACY_TABLES):  # parents first
+            if table in entries:
+                notes.append(_restore_from_legacy(conn, entries[table]))
+        notes.append("Removed the monitoring session tables.")
+        conn.execute(f"PRAGMA user_version = {V3}")
+        _check_integrity(conn, "the rolled-back database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return notes
+
+
+def _move_to_legacy(conn: sqlite3.Connection, table: str) -> str:
+    """Copy a table to legacy_<table> (no foreign keys), record its definition, drop it."""
+    original = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+    indexes = [
+        r[0]
+        for r in conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", (table,))
+    ]
+    rows = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    conn.execute(f"CREATE TABLE legacy_{table} AS SELECT * FROM {table}")
+    if conn.execute(f"SELECT COUNT(*) FROM legacy_{table}").fetchone()[0] != rows:
+        raise MigrationError(f"Copying {table} lost rows")
+    conn.execute(
+        "INSERT INTO legacy_catalog VALUES (?, ?, ?, ?, ?)",
+        (table, original, "".join(f"{sql};\n" for sql in indexes), rows, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    )
+    conn.execute(f"DROP TABLE {table}")  # its indexes go with it
+    return f"Moved {table} ({rows} rows) to legacy_{table}."
+
+
+def _restore_from_legacy(conn: sqlite3.Connection, entry: sqlite3.Row) -> str:
+    """Undo _move_to_legacy for one legacy_catalog entry, keeping every row."""
+    table = entry["name"]
+    conn.execute(entry["original_sql"])
+    columns = ", ".join(f'"{c}"' for c in _columns(conn, f"legacy_{table}"))
+    conn.execute(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM legacy_{table}")
+    index_sql = entry["index_sql"].strip()
+    for statement in _split(index_sql if not index_sql or index_sql.endswith(";") else index_sql + ";"):
+        conn.execute(statement)
+    conn.execute(f"DROP TABLE legacy_{table}")
+    conn.execute("DELETE FROM legacy_catalog WHERE name = ?", (table,))
+    return f"Restored {table} from legacy_{table}."
+
+
+def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
+    """Apply every pending migration up to target, in order (each in its own transaction)."""
     notes = []
     if version(conn) == V1:
         notes += migrate_to_v2(conn)
-    if version(conn) == V2:
+    if version(conn) == V2 and target >= V3:
         notes += migrate_to_v3(conn)
-    if version(conn) != LATEST:
-        raise MigrationError(f"Unknown database version {version(conn)}; this program knows up to {LATEST}")
+    if version(conn) == V3 and target >= V4:
+        notes += migrate_to_v4(conn)
+    if version(conn) != target:
+        raise MigrationError(f"Database is at version {version(conn)}; this program migrates up to {target}")
     return notes
 
 
 def rollback_latest(conn: sqlite3.Connection) -> list[str]:
     """Undo the newest migration only."""
     current = version(conn)
+    if current == V4:
+        return rollback_v4(conn)
     if current == V3:
         return rollback_v3(conn)
     if current == V2:
