@@ -40,6 +40,13 @@ Version 4 (Phase 4 Step 3a) stores monitoring sessions, for live cameras and upl
   v2 legacy tables: nothing is deleted and nothing is attributed to workers.
 Rollback refuses once any session exists; restore the backup instead.
 The monitoring runner needs version 4; the main page stops saving its results at version 4.
+
+Version 5 (Phase 4 Step 4) records who each tracked person is:
+- identity_links: "track T of session S is worker W from from_s to to_s" (to_s NULL: until the track
+  ends; worker NULL: not a worker), with its source, status and when it was made. Corrections never
+  delete a link: they mark it superseded (superseded_at, superseded_by), so the history is kept.
+  A deleted worker's links are removed with them, which makes that time unattributed again.
+Rollback refuses once any link exists; restore the backup instead.
 """
 
 from __future__ import annotations
@@ -50,8 +57,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-V1, V2, V3, V4 = 0, 2, 3, 4  # the original database has no version number (user_version 0)
-LATEST = V4
+V1, V2, V3, V4, V5 = 0, 2, 3, 4, 5  # the original database has no version number (user_version 0)
+LATEST = V5
 
 LEGACY_TABLES = ("assignments", "shifts", "station_hours", "station_totals")  # children first
 WORK_PROFILES = {"machine": "machine_tending", "tools": "hands_on", "computer": "hands_on"}
@@ -574,6 +581,69 @@ def rollback_v4(conn: sqlite3.Connection) -> list[str]:
     return notes
 
 
+_V5_OBJECTS = f"""
+CREATE TABLE identity_links (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    track_id INTEGER NOT NULL,
+    worker_id INTEGER REFERENCES workers(id) ON DELETE CASCADE,
+    from_s REAL NOT NULL DEFAULT 0,
+    to_s REAL,
+    source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'handover', 'reid')),
+    confidence REAL,
+    status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'suggested', 'rejected')),
+    created_at TEXT NOT NULL DEFAULT ({_NOW}),
+    superseded_at TEXT,
+    superseded_by INTEGER REFERENCES identity_links(id) ON DELETE SET NULL,
+    note TEXT,
+    CHECK (to_s IS NULL OR to_s > from_s)
+);
+CREATE INDEX identity_links_by_track ON identity_links (session_id, track_id);
+CREATE INDEX identity_links_by_worker ON identity_links (worker_id);
+"""
+
+
+def migrate_to_v5(conn: sqlite3.Connection) -> list[str]:
+    """Run inside one transaction. Returns notes for the operator."""
+    if version(conn) != V4:
+        raise MigrationError(f"Expected a v4 database (user_version {V4}), found user_version {version(conn)}")
+    if "identity_links" in _tables(conn):
+        raise MigrationError("Table identity_links already exists")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _split(_V5_OBJECTS):
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {V5}")
+        _check_integrity(conn, "the migrated database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Added identity links (which worker each tracked person is)."]
+
+
+def rollback_v5(conn: sqlite3.Connection) -> list[str]:
+    """Undo migrate_to_v5 inside one transaction. Refuses once any link exists."""
+    if version(conn) != V5:
+        raise MigrationError(f"Expected a v5 database (user_version {V5}), found user_version {version(conn)}")
+    links = conn.execute("SELECT COUNT(*) FROM identity_links").fetchone()[0]
+    if links:
+        raise MigrationError(
+            f"{links} identity link(s) exist and cannot be kept in v4. Restore the backup made before the v5 "
+            "migration instead."
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DROP TABLE identity_links")
+        conn.execute(f"PRAGMA user_version = {V4}")
+        _check_integrity(conn, "the rolled-back database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Removed the identity links table."]
+
+
 def _move_to_legacy(conn: sqlite3.Connection, table: str) -> str:
     """Copy a table to legacy_<table> (no foreign keys), record its definition, drop it."""
     original = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
@@ -616,6 +686,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
         notes += migrate_to_v3(conn)
     if version(conn) == V3 and target >= V4:
         notes += migrate_to_v4(conn)
+    if version(conn) == V4 and target >= V5:
+        notes += migrate_to_v5(conn)
     if version(conn) != target:
         raise MigrationError(f"Database is at version {version(conn)}; this program migrates up to {target}")
     return notes
@@ -624,6 +696,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
 def rollback_latest(conn: sqlite3.Connection) -> list[str]:
     """Undo the newest migration only."""
     current = version(conn)
+    if current == V5:
+        return rollback_v5(conn)
     if current == V4:
         return rollback_v4(conn)
     if current == V3:
