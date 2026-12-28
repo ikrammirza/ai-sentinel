@@ -309,32 +309,6 @@ class Database:
             ).fetchall()
         return [row["name"] for row in rows]
 
-    def save_zones(self, camera: str, zones: list[dict]) -> None:
-        """Replace the camera's saved zones (dicts as returned by load_zones)."""
-        with self._connect() as conn:
-            camera_id = self._camera_id(conn, camera)
-            conn.execute("DELETE FROM zones WHERE camera_id = ?", (camera_id,))
-            conn.executemany(
-                "INSERT INTO zones (camera_id, position, name, zone_type, polygon, color, loiter_s, "
-                "inactive_s, unattended_s, work_type, crew_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        camera_id,
-                        i,
-                        z["name"].strip(),
-                        z["type"],
-                        json.dumps(z["points"]),
-                        z["color"],
-                        z["loiter_s"],
-                        z["inactive_s"],
-                        z["unattended_s"],
-                        z["work_type"],
-                        z["crew_size"],
-                    )
-                    for i, z in enumerate(zones)
-                ],
-            )
-
     def load_zones(self, camera: str) -> list[dict]:
         """Return the camera's saved zones, or [] when it has none."""
         with self._connect() as conn:

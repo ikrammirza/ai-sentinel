@@ -182,45 +182,6 @@ def grab_picture(camera: Camera) -> np.ndarray:
         capture.release()
 
 
-def record_clip(camera: Camera, path: Path, seconds: float) -> None:
-    """Record a short clip, used to draw zones on the camera's real view."""
-    capture = open_camera(camera)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.stem}.part{path.suffix}")
-    frames: list[np.ndarray] = []
-    try:
-        started = time.monotonic()
-        interval, next_frame = 1.0 / config.CLIP_FPS, 0.0
-        reported = capture.get(cv2.CAP_PROP_FPS)
-        pace = 1.0 / reported if camera.is_file and reported > 0 else 0.0
-        while (elapsed := time.monotonic() - started) < seconds and capture.grab():
-            if elapsed >= next_frame:
-                ok, frame = capture.retrieve()
-                if ok:
-                    height, width = frame.shape[:2]
-                    if width > config.CLIP_MAX_WIDTH:
-                        size = (config.CLIP_MAX_WIDTH, round(height * config.CLIP_MAX_WIDTH / width / 2) * 2)
-                        frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
-                    frames.append(frame)
-                next_frame += interval
-            time.sleep(pace)
-        elapsed = max(time.monotonic() - started, 0.1)
-    finally:
-        capture.release()
-    if len(frames) < 2:
-        raise CameraError("The camera did not send enough pictures for a clip.")
-    height, width = frames[0].shape[:2]
-    writer = cv2.VideoWriter(
-        str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), len(frames) / elapsed, (width, height)
-    )
-    if not writer.isOpened():
-        raise CameraError("Could not write the clip file.")
-    for frame in frames:
-        writer.write(frame)
-    writer.release()
-    os.replace(temporary, path)
-
-
 # --------------------------------------------------------------------------------------
 # Streaming
 # --------------------------------------------------------------------------------------

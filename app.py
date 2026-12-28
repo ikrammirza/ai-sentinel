@@ -1,8 +1,9 @@
 """AI Sentinel: Streamlit interface.
 
-Video ingestion, a click-to-draw editor for typed zones saved per camera, live tracking with
-zone alerts, zone analytics and activity analysis.
-Workers are managed in pages/1_Workers.py.
+Video ingestion, zones loaded per camera (and adjustable for the current run), live tracking with
+zone entry and exit events, zone analytics and activity analysis.
+Workers are managed in pages/1_Workers.py, cameras in pages/2_Cameras.py and saved zones in
+pages/3_Zones.py.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import html
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 
 import altair as alt
@@ -283,57 +283,10 @@ def camera_load_zones() -> None:
         st.session_state.zone_notice = ("error", f"Could not load the zones: {exc}")
 
 
-def camera_save_zones() -> None:
-    camera = st.session_state.camera_name.strip()
-    try:
-        get_db().save_zones(camera, st.session_state.zones)
-        st.session_state.zone_notice = ("success", f"Saved the zones for '{camera}'.")
-    except (sqlite3.Error, ValueError) as exc:
-        st.session_state.zone_notice = ("error", f"Could not save the zones: {exc}")
-
-
 def _set_zones(zones: list[dict]) -> None:
     st.session_state.zones = zones
     st.session_state.selected_zone_id = zones[0]["id"] if zones else None
     st.session_state.zone_text_dirty = {z["id"] for z in zones}
-
-
-@dataclass(frozen=True)
-class CameraClip:
-    """A clip recorded on the Cameras page, usable like an uploaded file."""
-
-    camera: str
-    path: Path
-
-    @property
-    def name(self) -> str:
-        return f"{self.camera}.mp4"
-
-    def getvalue(self) -> bytes:
-        return self.path.read_bytes()
-
-
-def camera_clips() -> list[CameraClip]:
-    try:
-        cameras = get_db().load_cameras()
-    except sqlite3.Error:
-        return []
-    clips = [CameraClip(camera.name, config.CLIP_DIR / f"{camera.camera_id}.mp4") for camera in cameras]
-    return [clip for clip in clips if clip.path.is_file()]
-
-
-def clip_chosen() -> None:
-    """Work on the zones of the camera the clip came from."""
-    clip = st.session_state.camera_clip
-    if clip is None:
-        return
-    st.session_state.camera_name = clip.camera
-    st.session_state.pop("camera_input", None)  # redraw the name box with the new value
-    try:
-        if not _load_saved_zones(clip.camera):
-            _set_zones([])  # another camera's zones would not fit this view
-    except sqlite3.Error as exc:
-        st.session_state.zone_notice = ("error", f"Could not load the zones: {exc}")
 
 
 def zone_add() -> None:
@@ -763,18 +716,6 @@ uploaded = st.file_uploader(
     type=[ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS],
     help="Supported formats: MP4, AVI, MOV",
 )
-clips = camera_clips()
-if uploaded is None and clips:
-    uploaded = st.selectbox(
-        "Or use a clip from a camera",
-        options=[None, *clips],
-        format_func=lambda clip: "Choose a camera" if clip is None else clip.camera,
-        key="camera_clip",
-        on_change=clip_chosen,
-        help="Record clips on the Cameras page. Draw the zones here and save them; live monitoring uses "
-        "them within a few seconds.",
-    )
-
 if uploaded is None:
     reset_detection()
     st.session_state.det_video = None
@@ -911,7 +852,8 @@ with st.sidebar:
         value=st.session_state.camera_name,
         key="camera_input",
         disabled=is_running,
-        help="Zones are saved per camera, and each run is stored under this name.",
+        help="Saved zones are loaded for this camera, and each run is stored under this name. "
+        "Zones are saved on the Zones page.",
     )
     camera_ok = bool(st.session_state.camera_name.strip())
     if not camera_ok:
@@ -1027,15 +969,10 @@ with st.sidebar:
             use_container_width=True,
         )
 
-    # Drawn after the zone widgets, so it always saves the edits that are on screen.
-    if st.button(
-        "Save zones for this camera",
-        disabled=is_running or not camera_ok or bool(check_zones(zones)),
-        use_container_width=True,
-        help="Replaces the zones previously saved for this camera.",
-    ):
-        camera_save_zones()
-        st.rerun()  # show the result and refresh the list of saved cameras
+    st.info(
+        "Changes here apply to this run only. To save zones and assign workers to them, use the "
+        "**Zones** page, then press **Load saved zones**."
+    )
 
     st.caption(
         "Settings are locked while processing. Press Stop to change them.\n\n"
