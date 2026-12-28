@@ -11,6 +11,7 @@ backs it up first. The worker methods need version 2 and the zone methods versio
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,10 +20,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import time as unix_time
 
+from sentinel import config
 from sentinel.activity.monitor import ActivitySegment
 from sentinel.storage import migrate
 from sentinel.vision.cameras import Camera
 from sentinel.zones.engine import SecurityEvent
+from sentinel.zones.geometry import ZoneConfigError, validate_polygon
 from sentinel.zones.presence import ZoneVisitRecord
 
 RUN_RUNNING = "running"
@@ -37,6 +40,22 @@ WORKER_CODE_MAX = 20
 
 class WorkerError(ValueError):
     """A worker change that was refused; the message says what to do."""
+
+
+class ZoneError(ValueError):
+    """A zone change that was refused; the message says what to do."""
+
+
+@dataclass(frozen=True)
+class Zone:
+    id: int
+    camera_id: int
+    position: int  # display order within the camera
+    name: str
+    points: list[tuple[float, float]]  # normalized (x, y), 0..1 from the top-left corner
+    color: str  # #RRGGBB
+    work_profile: str  # a key of config.WORK_PROFILES
+    worker_ids: tuple[int, ...]  # assigned workers
 
 
 @dataclass(frozen=True)
@@ -222,6 +241,15 @@ class Database:
             )
             conn.execute("DELETE FROM live_status WHERE camera_id = ?", (camera_id,))
 
+    def all_cameras(self) -> list[Camera]:
+        """Every camera, including those used only for uploaded videos (no address)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM cameras ORDER BY name COLLATE NOCASE").fetchall()
+        return [
+            Camera(r["id"], r["name"], r["source"], r["username"], bytes(r["password"]), bool(r["enabled"]))
+            for r in rows
+        ]
+
     # ---------- background service ----------
     def service_started(self, pid: int) -> None:
         with self._connect() as conn:
@@ -329,6 +357,104 @@ class Database:
             }
             for row in rows
         ]
+
+    # ---------- zones by id (version 3) ----------
+    def list_zones(self, camera_id: int) -> list[Zone]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM zones WHERE camera_id = ? ORDER BY position, id", (camera_id,)
+            ).fetchall()
+            return [_zone(conn, row) for row in rows]
+
+    def get_zone(self, zone_id: int) -> Zone | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM zones WHERE id = ?", (zone_id,)).fetchone()
+            return _zone(conn, row) if row else None
+
+    def save_zone(
+        self, camera_id: int, zone_id: int | None, name: str, points: list, color: str, work_profile: str
+    ) -> int:
+        """Add (zone_id None) or update a zone in place. Its id and worker assignments are kept."""
+        name = " ".join((name or "").split())
+        if not name:
+            raise ZoneError("Enter a name for the zone.")
+        if len(name) > config.ZONE_NAME_MAX:
+            raise ZoneError(f"The zone name is too long: at most {config.ZONE_NAME_MAX} characters.")
+        if not name.isascii():
+            raise ZoneError("Use plain English letters and digits in zone names: other scripts cannot be drawn on the video.")
+        try:
+            polygon = validate_polygon(points)
+        except ZoneConfigError as exc:
+            raise ZoneError(str(exc)) from exc
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", color or ""):
+            raise ZoneError("Pick a colour for the zone.")
+        if work_profile not in config.WORK_PROFILES:
+            raise ZoneError("Choose a work profile for the zone.")
+        polygon_json = json.dumps([[round(x, 4), round(y, 4)] for x, y in polygon])
+        with self._connect() as conn:
+            if not conn.execute("SELECT 1 FROM cameras WHERE id = ?", (camera_id,)).fetchone():
+                raise ZoneError("This camera no longer exists. Reload the page.")
+            if zone_id is not None:
+                _require_zone(conn, zone_id)
+            clash = conn.execute(
+                "SELECT 1 FROM zones WHERE camera_id = ? AND lower(name) = lower(?) AND id IS NOT ?",
+                (camera_id, name, zone_id),
+            ).fetchone()
+            if clash:
+                raise ZoneError(f"This camera already has a zone named {name}. Each zone needs its own name.")
+            if zone_id is None:
+                position = conn.execute(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM zones WHERE camera_id = ?", (camera_id,)
+                ).fetchone()[0]
+                return conn.execute(
+                    "INSERT INTO zones (camera_id, position, name, zone_type, polygon, color, loiter_s, work_type, "
+                    "work_profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        camera_id, position, name, config.DEFAULT_ZONE_TYPE, polygon_json, color,
+                        config.LOITERING_THRESHOLD_S, config.DEFAULT_WORK_TYPE, work_profile,
+                    ),
+                ).lastrowid
+            conn.execute(
+                "UPDATE zones SET name = ?, polygon = ?, color = ?, work_profile = ? WHERE id = ?",
+                (name, polygon_json, color, work_profile, zone_id),
+            )
+            return zone_id
+
+    def delete_zone(self, zone_id: int) -> None:
+        """Remove the zone and its worker assignments. Past visits and events keep the zone name."""
+        with self._connect() as conn:
+            _require_zone(conn, zone_id)
+            conn.execute("DELETE FROM zones WHERE id = ?", (zone_id,))
+
+    def set_zone_workers(self, zone_id: int, worker_ids: list[int]) -> None:
+        """Make these the zone's assigned workers. Archived workers already assigned may stay;
+        new assignments must be active workers."""
+        wanted = set(worker_ids)
+        with self._connect() as conn:
+            _require_zone(conn, zone_id)
+            current = {r[0] for r in conn.execute("SELECT worker_id FROM zone_workers WHERE zone_id = ?", (zone_id,))}
+            for worker_id in wanted - current:
+                row = conn.execute("SELECT name, active FROM workers WHERE id = ?", (worker_id,)).fetchone()
+                if row is None:
+                    raise ZoneError("A selected worker no longer exists. Reload the page.")
+                if not row["active"]:
+                    raise ZoneError(f"{row['name']} is archived and cannot be assigned. Restore them on the Workers page first.")
+                conn.execute("INSERT INTO zone_workers (zone_id, worker_id) VALUES (?, ?)", (zone_id, worker_id))
+            for worker_id in current - wanted:
+                conn.execute("DELETE FROM zone_workers WHERE zone_id = ? AND worker_id = ?", (zone_id, worker_id))
+
+    def worker_zone_names(self) -> dict[int, list[str]]:
+        """worker id -> ["Camera: Zone", ...] for the Workers page."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT zw.worker_id, c.name AS camera, z.name AS zone FROM zone_workers zw "
+                "JOIN zones z ON z.id = zw.zone_id JOIN cameras c ON c.id = z.camera_id "
+                "ORDER BY c.name COLLATE NOCASE, z.position"
+            ).fetchall()
+        names: dict[int, list[str]] = {}
+        for row in rows:
+            names.setdefault(row["worker_id"], []).append(f"{row['camera']}: {row['zone']}")
+        return names
 
     # ---------- workers ----------
     def load_workers(self) -> list[dict]:
@@ -443,6 +569,21 @@ class Database:
                     for a in activities or []
                 ],
             )
+
+
+# ---------- zone helpers ----------
+def _zone(conn: sqlite3.Connection, row: sqlite3.Row) -> Zone:
+    workers = tuple(
+        r[0] for r in conn.execute("SELECT worker_id FROM zone_workers WHERE zone_id = ? ORDER BY worker_id", (row["id"],))
+    )
+    profile = row["work_profile"] if row["work_profile"] in config.WORK_PROFILES else config.DEFAULT_WORK_PROFILE
+    points = [(float(x), float(y)) for x, y in json.loads(row["polygon"])]
+    return Zone(row["id"], row["camera_id"], row["position"], row["name"], points, row["color"], profile, workers)
+
+
+def _require_zone(conn: sqlite3.Connection, zone_id: int) -> None:
+    if not conn.execute("SELECT 1 FROM zones WHERE id = ?", (zone_id,)).fetchone():
+        raise ZoneError("This zone no longer exists. It may have been deleted in another window; reload the page.")
 
 
 # ---------- worker helpers ----------

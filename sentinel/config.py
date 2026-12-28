@@ -96,12 +96,19 @@ WORK_TYPE_IDLE_S: dict[str, float] = {"computer": 0.0, "machine": 600.0, "tools"
 DEFAULT_WORK_TYPE = "machine"
 STATION_AWAY_S = 300.0  # stored with new zones; no longer raises an alert
 
+# ---------- Zones page ----------
+# Work profile per zone (stored value -> label). Engagement rules use it from Phase 4 Step 6 on.
+WORK_PROFILES: dict[str, str] = {"hands_on": "Hands-on", "machine_tending": "Machine tending"}
+DEFAULT_WORK_PROFILE = "hands_on"
+ZONE_NAME_MAX = 40
+
 REJOIN_GAP_S = 10.0  # a lost person who reappears within this time is the same visit...
 REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person heights)
 
 # ---------- Live cameras ----------
 LIVE_DIR = BASE_DIR / "outputs" / "live"  # newest picture of each camera
-CLIP_DIR = BASE_DIR / "outputs" / "clips"  # short clips for drawing zones
+CLIP_DIR = BASE_DIR / "outputs" / "clips"  # clips recorded by earlier versions (no longer made)
+BACKGROUND_DIR = BASE_DIR / "outputs" / "backgrounds"  # one picture per camera for drawing zones
 SERVICE_LOG = BASE_DIR / "outputs" / "service.log"
 SERVICE_LOCK = BASE_DIR / "outputs" / "service.lock"
 
