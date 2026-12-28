@@ -1,7 +1,8 @@
-"""SQLite storage for AI Sentinel: cameras, zones, workers, shifts, and the results of each run.
+"""SQLite storage for AI Sentinel: cameras, zones, workers, and the results of each run.
 
 Uses only the standard library. A connection is opened per operation, so one Database object
-can be shared between Streamlit sessions.
+can be shared between Streamlit sessions. Schema versions after the original layout are applied by
+hand with sentinel/storage/migrate.py, never on opening; this module works with both layouts.
 """
 
 from __future__ import annotations
@@ -91,21 +92,6 @@ CREATE TABLE IF NOT EXISTS workers (
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     code TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS shifts (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    start_time TEXT NOT NULL,
-    end_time TEXT NOT NULL,
-    breaks TEXT NOT NULL
-);
--- A worker has one station per shift. Stations are found by camera and zone name.
-CREATE TABLE IF NOT EXISTS assignments (
-    shift_id INTEGER NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
-    worker_id INTEGER NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
-    camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    zone_name TEXT NOT NULL COLLATE NOCASE,
-    PRIMARY KEY (shift_id, worker_id)
-);
 CREATE TABLE IF NOT EXISTS live_status (
     camera_id INTEGER PRIMARY KEY REFERENCES cameras(id) ON DELETE CASCADE,
     state TEXT NOT NULL,
@@ -121,37 +107,8 @@ CREATE TABLE IF NOT EXISTS service (
     heartbeat REAL NOT NULL,
     stop_requested INTEGER NOT NULL
 );
--- Live results per clock hour and shift, for the reports. shift_date is the day the shift began.
-CREATE TABLE IF NOT EXISTS station_hours (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    zone_name TEXT NOT NULL,
-    hour_start TEXT NOT NULL,
-    shift_name TEXT NOT NULL,
-    shift_date TEXT NOT NULL,
-    work_type TEXT NOT NULL,
-    crew_size INTEGER NOT NULL,
-    active_s REAL NOT NULL,
-    idle_s REAL NOT NULL,
-    unclear_s REAL NOT NULL,
-    away_s REAL NOT NULL,
-    break_s REAL NOT NULL,
-    expected_s REAL NOT NULL,
-    PRIMARY KEY (run_id, zone_name, hour_start, shift_name)
-);
-CREATE INDEX IF NOT EXISTS station_hours_by_date ON station_hours (shift_date);
-CREATE TABLE IF NOT EXISTS station_totals (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    zone_name TEXT NOT NULL,
-    work_type TEXT NOT NULL,
-    crew_size INTEGER NOT NULL,
-    active_s REAL NOT NULL,
-    idle_s REAL NOT NULL,
-    unclear_s REAL NOT NULL,
-    away_s REAL NOT NULL,
-    break_s REAL NOT NULL,
-    expected_s REAL NOT NULL,
-    PRIMARY KEY (run_id, zone_name)
-);
+-- The former shifts, assignments, station_hours and station_totals tables are no longer created.
+-- Databases that have them keep them until migrate.py moves them to legacy_* tables.
 """
 
 
@@ -334,7 +291,7 @@ class Database:
             for row in rows
         ]
 
-    # ---------- workers, shifts and assignments ----------
+    # ---------- workers ----------
     @staticmethod
     def _delete_missing(conn: sqlite3.Connection, table: str, kept_ids: list[int]) -> None:
         for row in conn.execute(f"SELECT id FROM {table}").fetchall():
@@ -346,10 +303,14 @@ class Database:
             return [dict(row) for row in conn.execute("SELECT id, name, code FROM workers ORDER BY name")]
 
     def save_workers(self, workers: list[dict]) -> None:
-        """Replace the worker list. Rows with an id are updated; missing workers are deleted
-        together with their assignments."""
+        """Replace the worker list. Rows with an id are updated; missing workers are deleted."""
         with self._connect() as conn:
             self._delete_missing(conn, "workers", [w["id"] for w in workers if w["id"]])
+            # Free changed codes first, so two workers can swap codes even where codes are unique.
+            current = {row["id"]: row["code"] for row in conn.execute("SELECT id, code FROM workers")}
+            for worker in workers:
+                if worker["id"] and current.get(worker["id"]) != worker["code"].strip():
+                    conn.execute("UPDATE workers SET code = ? WHERE id = ?", (f"~pending~{worker['id']}", worker["id"]))
             for worker in workers:
                 values = (worker["name"].strip(), worker["code"].strip())
                 if worker["id"]:
