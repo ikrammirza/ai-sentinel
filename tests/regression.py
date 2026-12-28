@@ -125,7 +125,7 @@ def run_case(name: str, spec: dict, models: dict) -> dict:
         started = time.perf_counter()
         last_t = 0.0
         results = process_video(
-            video, model, engine, fps, CONFIDENCE, IMGSZ, False, spec["frame_step"], monitor
+            video, model, engine, fps, CONFIDENCE, IMGSZ, spec["frame_step"], monitor
         )
         with closing(results):
             for result in results:

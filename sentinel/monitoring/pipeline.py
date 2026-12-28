@@ -44,12 +44,11 @@ def process_frame(
     engine: EventEngine,
     conf: float = DEFAULT_CONFIDENCE,
     imgsz: int = DEFAULT_IMGSZ,
-    people_only: bool = False,
     monitor: ActivityMonitor | None = None,
 ) -> FrameResult:
     """Track, evaluate and annotate one picture. Call in time order for each camera or video."""
     started = time.perf_counter()
-    detections = track_objects(model, frame, conf, imgsz, people_only)
+    detections = track_objects(model, frame, conf, imgsz)
     infer_ms = (time.perf_counter() - started) * 1000.0
 
     if monitor is not None:  # like the zone counts, labels show the previous frame's state
@@ -72,7 +71,6 @@ def process_video(
     fps: float,
     conf: float = DEFAULT_CONFIDENCE,
     imgsz: int = DEFAULT_IMGSZ,
-    people_only: bool = False,
     frame_step: int = 1,
     monitor: ActivityMonitor | None = None,
 ) -> Iterator[FrameResult]:
@@ -96,7 +94,7 @@ def process_video(
                 continue
 
             yield process_frame(
-                frame, frame_idx, frame_idx / fps, model, engine, conf, imgsz, people_only, monitor
+                frame, frame_idx, frame_idx / fps, model, engine, conf, imgsz, monitor
             )
     finally:
         cap.release()

@@ -67,12 +67,10 @@ def track_objects(
     frame_bgr: np.ndarray,
     conf: float = DEFAULT_CONFIDENCE,
     imgsz: int = DEFAULT_IMGSZ,
-    people_only: bool = False,
 ) -> list[dict]:
-    """Detect and track objects in one BGR frame (call once per frame, in order).
+    """Detect and track people in one BGR frame (call once per frame, in order).
 
-    Returns detections for TARGET_CLASSES (or only people if people_only) whose
-    confidence >= conf. Each detection is a dict with: class_id, label (upper-case),
+    Returns person detections whose confidence >= conf. Each detection is a dict with: class_id, label (upper-case),
     confidence (0-1), bbox (x1, y1, x2, y2) and track_id (int, or None when the
     tracker has not confirmed a track for that box yet). With a pose model only people are
     returned, each with 'keypoints': a 17x3 array of x, y (pixels) and confidence.
@@ -80,7 +78,7 @@ def track_objects(
     if frame_bgr is None or frame_bgr.size == 0:
         return []
 
-    classes = [PERSON_CLASS_ID] if people_only or model.task == "pose" else list(TARGET_CLASSES)
+    classes = [PERSON_CLASS_ID]  # people only, with the detection and the pose model alike
 
     last_id = _id_counter()._count
     try:

@@ -960,16 +960,7 @@ with st.sidebar:
         "Analyse activity",
         value=True,
         disabled=is_running,
-        help="Recognises standing, walking, sitting and inactivity. Uses a pose model that detects "
-        "people only, so vehicles and bags are not reported.",
-    )
-    people_only = st.checkbox(
-        "Track people only",
-        value=False,
-        disabled=is_running or analyse_activity,
-        help="Off: all 9 supported classes are detected, and IDs are shown for people. "
-        "On: only people are detected and tracked (faster, and person IDs are never skipped "
-        "because of vehicles or bags).",
+        help="Recognises standing, walking, sitting and inactivity. Uses a pose model.",
     )
 
     st.divider()
@@ -1359,7 +1350,7 @@ if det_state != "running":
             if summary_rows:
                 st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
             else:
-                st.write("No objects of the supported classes were detected.")
+                st.write("No people were detected.")
             st.caption(
                 "Counts are detections summed across the processed frames, not unique objects."
             )
@@ -1431,7 +1422,7 @@ else:
     run_status = RUN_STOPPED  # kept when Streamlit interrupts the loop (Stop / Reset)
     start_time = last_analytics = last_save = time.perf_counter()
     frames = process_video(
-        video_path, model, engine, video_fps, conf_threshold, imgsz, people_only, frame_step, monitor
+        video_path, model, engine, video_fps, conf_threshold, imgsz, frame_step, monitor
     )
     try:
         with closing(frames):

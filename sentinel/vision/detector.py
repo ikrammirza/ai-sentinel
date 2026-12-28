@@ -19,31 +19,11 @@ DEFAULT_CONFIDENCE = 0.35
 DEFAULT_IMGSZ = 640
 DEVICE = "cpu"
 
-# COCO class id -> class name (the only classes AI Sentinel reports).
-TARGET_CLASSES: dict[int, str] = {
-    0: "person",
-    1: "bicycle",
-    2: "car",
-    3: "motorcycle",
-    5: "bus",
-    7: "truck",
-    24: "backpack",
-    26: "handbag",
-    28: "suitcase",
-}
+# COCO class id -> class name. AI Sentinel detects and tracks people only.
+TARGET_CLASSES: dict[int, str] = {0: "person"}
 
-# One consistent colour per class, in BGR order (OpenCV).
-CLASS_COLORS_BGR: dict[str, tuple[int, int, int]] = {
-    "person": (151, 220, 61),
-    "bicycle": (255, 191, 0),
-    "car": (255, 128, 0),
-    "motorcycle": (0, 165, 255),
-    "bus": (0, 215, 255),
-    "truck": (0, 100, 255),
-    "backpack": (255, 0, 200),
-    "handbag": (203, 100, 255),
-    "suitcase": (255, 255, 0),
-}
+# Box colour per class, in BGR order (OpenCV).
+CLASS_COLORS_BGR: dict[str, tuple[int, int, int]] = {"person": (151, 220, 61)}
 DEFAULT_COLOR_BGR = (200, 200, 200)
 
 
@@ -96,69 +76,6 @@ def load_model(model_path: str = MODEL_NAME) -> "YOLO":
         raise
     except Exception as exc:  # download failure, corrupt weights, torch errors...
         raise DetectorError(f"Failed to load '{model_path}': {exc}") from exc
-
-
-def detect_objects(
-    model: "YOLO",
-    frame_bgr: np.ndarray,
-    conf: float = DEFAULT_CONFIDENCE,
-    imgsz: int = DEFAULT_IMGSZ,
-) -> list[dict]:
-    """Run YOLO on one BGR frame and return detections for TARGET_CLASSES only.
-
-    Each detection is a dict with: class_id, label (upper-case), confidence (0-1),
-    bbox (x1, y1, x2, y2) in pixel coordinates. Returns [] when nothing is found.
-
-    Note: this is plain detection (no tracking). Do not mix it with tracker.track_objects()
-    on the same model instance inside one run.
-    """
-    if frame_bgr is None or frame_bgr.size == 0:
-        return []
-
-    try:
-        results = model.predict(
-            frame_bgr,
-            conf=conf,
-            imgsz=imgsz,
-            classes=list(TARGET_CLASSES),
-            device=DEVICE,
-            verbose=False,
-        )
-    except Exception as exc:
-        raise DetectorError(f"YOLO inference failed: {exc}") from exc
-
-    if not results:
-        return []
-    boxes = results[0].boxes
-    if boxes is None or len(boxes) == 0:
-        return []
-
-    xyxy = boxes.xyxy.cpu().numpy()
-    confidences = boxes.conf.cpu().numpy()
-    class_ids = boxes.cls.cpu().numpy().astype(int)
-
-    height, width = frame_bgr.shape[:2]
-    detections: list[dict] = []
-    for (x1, y1, x2, y2), score, class_id in zip(xyxy, confidences, class_ids):
-        name = TARGET_CLASSES.get(int(class_id))
-        if name is None:
-            continue
-        detections.append(
-            {
-                "class_id": int(class_id),
-                "label": name.upper(),
-                "confidence": float(score),
-                "bbox": (
-                    int(max(0, min(width - 1, x1))),
-                    int(max(0, min(height - 1, y1))),
-                    int(max(0, min(width - 1, x2))),
-                    int(max(0, min(height - 1, y2))),
-                ),
-            }
-        )
-
-    detections.sort(key=lambda d: d["confidence"], reverse=True)
-    return detections
 
 
 def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray:

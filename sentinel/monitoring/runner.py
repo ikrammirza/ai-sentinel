@@ -200,7 +200,7 @@ class CameraWorker:
             session.monitor.update([], t, frame.shape[0])
             return True
         result = process_frame(
-            frame, 0, t, self.model, session.engine, imgsz=config.LIVE_IMGSZ, people_only=True,
+            frame, 0, t, self.model, session.engine, imgsz=config.LIVE_IMGSZ,
             monitor=session.monitor,
         )
         self.last_inference = now
