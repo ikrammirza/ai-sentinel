@@ -33,7 +33,6 @@ RUN_RUNNING = "running"
 RUN_FINISHED = "finished"
 RUN_STOPPED = "stopped"
 RUN_ERROR = "error"
-LIVE_RUN_NAME = "Live"  # video_name of runs made by the background service
 
 WORKER_NAME_MAX = 60
 WORKER_CODE_MAX = 20
@@ -147,8 +146,8 @@ class Worker:
     created_at: str | None  # None for workers added before these were recorded
     updated_at: str | None
 
-# visits and events keep their own copy of the zone name and type, so history stays correct
-# after a zone is renamed or deleted. Times ending in _s are video seconds.
+# The original (version 1) layout of the tables that are still created for a brand-new file; the
+# migrations in migrate.py then bring it to the latest version. Times ending in _s are video seconds.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cameras (
     id INTEGER PRIMARY KEY,
@@ -167,46 +166,6 @@ CREATE TABLE IF NOT EXISTS zones (
     work_type TEXT NOT NULL DEFAULT 'machine',
     crew_size INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (camera_id, position)
-);
-CREATE TABLE IF NOT EXISTS runs (
-    id INTEGER PRIMARY KEY,
-    camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    video_name TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    status TEXT NOT NULL,
-    processed_until_s REAL NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS visits (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    visit_no INTEGER NOT NULL,
-    track_id INTEGER NOT NULL,
-    zone_name TEXT NOT NULL,
-    zone_type TEXT NOT NULL,
-    entry_s REAL NOT NULL,
-    exit_s REAL,
-    end_reason TEXT,
-    PRIMARY KEY (run_id, visit_no)
-);
-CREATE TABLE IF NOT EXISTS events (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    event_id TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    track_id INTEGER NOT NULL,
-    zone_name TEXT NOT NULL,
-    timestamp_s REAL NOT NULL,
-    description TEXT NOT NULL,
-    snapshot_path TEXT,
-    PRIMARY KEY (run_id, event_id)
-);
-CREATE TABLE IF NOT EXISTS activities (
-    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    segment_no INTEGER NOT NULL,
-    track_id INTEGER NOT NULL,
-    activity TEXT NOT NULL,
-    start_s REAL NOT NULL,
-    end_s REAL NOT NULL,
-    inactive_s REAL NOT NULL,
-    PRIMARY KEY (run_id, segment_no)
 );
 CREATE TABLE IF NOT EXISTS workers (
     id INTEGER PRIMARY KEY,
@@ -228,8 +187,9 @@ CREATE TABLE IF NOT EXISTS service (
     heartbeat REAL NOT NULL,
     stop_requested INTEGER NOT NULL
 );
--- The former shifts, assignments, station_hours and station_totals tables are no longer created.
--- Databases that have them keep them until migrate.py moves them to legacy_* tables.
+-- The former shifts, assignments, station_hours and station_totals tables, and since version 4 runs,
+-- visits, events and activities, are no longer created. Databases that have them keep them until
+-- migrate.py moves them to legacy_* tables; monitoring results go to the version 4 session tables.
 """
 
 
@@ -253,7 +213,8 @@ class Database:
                 ("cameras", "password", "BLOB NOT NULL DEFAULT x''"),  # encrypted, see cameras.py
                 ("cameras", "enabled", "INTEGER NOT NULL DEFAULT 1"),
             ):
-                if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if existing and column not in existing:  # no columns: the table is not there (runs at v4)
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         if brand_new:
             self._bring_new_database_up_to_date()
@@ -313,6 +274,11 @@ class Database:
                 (name, camera.source, camera.username, camera.password_encrypted, camera.enabled, camera_id),
             )
 
+    def set_camera_enabled(self, camera_id: int, enabled: bool) -> None:
+        """Start (True) or stop (False) live monitoring of a camera; the runner follows within seconds."""
+        with self._connect() as conn:
+            conn.execute("UPDATE cameras SET enabled = ? WHERE id = ?", (int(enabled), camera_id))
+
     def remove_connection(self, camera_id: int) -> None:
         """Forget the address and password. Zones, crews and history stay."""
         with self._connect() as conn:
@@ -335,10 +301,7 @@ class Database:
         with self._connect() as conn:
             conn.execute("INSERT OR REPLACE INTO service VALUES (1, ?, ?, 0)", (pid, unix_time()))
             conn.execute("DELETE FROM live_status")
-            conn.execute(  # left over from a crash or power cut
-                "UPDATE runs SET status = ? WHERE status = ? AND video_name = ?",
-                (RUN_STOPPED, RUN_RUNNING, LIVE_RUN_NAME),
-            )
+            # Sessions left open by a crash or power cut: see interrupt_open_sessions.
 
     def service_heartbeat(self) -> bool:
         """Tell the pages that the service is alive. Returns True when it should stop."""
@@ -571,7 +534,7 @@ class Database:
             _require_worker(conn, worker_id)
             conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
 
-    # ---------- runs ----------
+    # ---------- runs (the main page, up to version 3) ----------
     def start_run(self, camera: str, video_name: str, recorded_at: datetime | None = None) -> int:
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._connect() as conn:

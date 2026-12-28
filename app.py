@@ -31,6 +31,7 @@ except ImportError:  # optional: the text-based polygon editor still works witho
 from sentinel import config
 from sentinel.activity.monitor import ActivityMonitor, summarize_people, summarize_zone_activity
 from sentinel.activity.posture import ACTIVITIES, SITTING, STANDING, UNKNOWN, WALKING
+from sentinel.storage import migrate
 from sentinel.storage.database import RUN_ERROR, RUN_FINISHED, RUN_RUNNING, RUN_STOPPED, Database
 from sentinel.vision.detector import (
     DEFAULT_CONFIDENCE,
@@ -1270,7 +1271,11 @@ else:
 
     run_id = None
     try:
-        run_id = get_db().start_run(st.session_state.camera_name, uploaded.name)
+        if get_db().schema_version() >= migrate.V4:
+            # Since version 4, monitoring results are stored as sessions by the background runner.
+            stats["db_error"] = "this page no longer saves results; saved analysis moves to the Monitoring page."
+        else:
+            run_id = get_db().start_run(st.session_state.camera_name, uploaded.name)
     except sqlite3.Error as exc:
         stats["db_error"] = str(exc)  # analysis still works without the database
 

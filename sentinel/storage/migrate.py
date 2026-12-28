@@ -39,8 +39,7 @@ Version 4 (Phase 4 Step 3a) stores monitoring sessions, for live cameras and upl
 - runs, visits, events and activities move to legacy_* copies (recorded in legacy_catalog), like the
   v2 legacy tables: nothing is deleted and nothing is attributed to workers.
 Rollback refuses once any session exists; restore the backup instead.
-Version 4 is not switched on yet (LATEST stays 3): the main page and the camera service still write
-runs, so the new runner (Step 3c) switches it on together with the code that uses these tables.
+The monitoring runner needs version 4; the main page stops saving its results at version 4.
 """
 
 from __future__ import annotations
@@ -52,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 V1, V2, V3, V4 = 0, 2, 3, 4  # the original database has no version number (user_version 0)
-LATEST = V3  # becomes V4 in Step 3c, when the new runner uses the v4 tables
+LATEST = V4
 
 LEGACY_TABLES = ("assignments", "shifts", "station_hours", "station_totals")  # children first
 WORK_PROFILES = {"machine": "machine_tending", "tools": "hands_on", "computer": "hands_on"}

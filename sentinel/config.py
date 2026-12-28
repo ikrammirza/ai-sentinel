@@ -133,6 +133,10 @@ CAMERA_RETRY_S = (1.0, 3.0, 5.0, 10.0)  # waiting times between connection attem
 SIGNAL_LOST_S = 10.0  # no picture for this long ends the session
 SERVICE_SILENT_S = 60.0  # without a sign of life for this long, the service counts as stopped
 SERVICE_REFRESH_S = 3.0  # how often the service looks for changed settings
+OBSERVE_GAP_VIDEO_S = 2.0  # a track missing for longer ends its visible period (videos)
+OBSERVE_GAP_LIVE_S = 3.0  # the same for live cameras, which are analysed less often
+COMMAND_POLL_S = 1.0  # how often the runner reads Pause, Resume and Stop for a video
+VIDEO_SAVE_INTERVAL_S = 5.0  # how often a video session saves its results
 
 # ---------- Snapshots ----------
 SNAPSHOT_KEEP_DAYS = 30  # the monitoring service deletes older alert pictures (0 = keep all)

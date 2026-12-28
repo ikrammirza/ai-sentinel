@@ -86,6 +86,10 @@ class ActivityMonitor:
         """Segments that may still change."""
         return {track.segment.segment_no for track in self._tracks.values()}
 
+    def open_motion_periods(self) -> list[MotionPeriod]:
+        """Movement periods that may still change."""
+        return [track.motion for track in self._tracks.values()]
+
     # ---------- main entry point ----------
     def update(self, detections: list[dict], timestamp_s: float, frame_height: int) -> None:
         t = float(timestamp_s)
