@@ -8,6 +8,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -37,6 +38,7 @@ def v2_database(folder: Path) -> Database:
     db = Database(folder / "workers.db")
     if db.schema_version() < migrate.V2:
         conn = sqlite3.connect(db.path, isolation_level=None)
+        conn.row_factory = sqlite3.Row
         try:
             migrate.migrate_to_v2(conn)
         finally:
@@ -90,9 +92,30 @@ def check_worker_methods(db: Database) -> None:
     refused("delete of a deleted worker refused", lambda: db.delete_worker(arun), "no longer exists")
 
 
+def check_database_versions(folder: Path) -> None:
+    fresh = Database(folder / "new.db")
+    check("a brand-new database is created at version 2", fresh.schema_version() == migrate.V2)
+    with closing(sqlite3.connect(fresh.path)) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    check("a brand-new database has the tables the app uses", {"cameras", "zones", "workers", "runs", "visits", "events", "activities"} <= tables)
+    check("a brand-new database has no retired tables", not {"shifts", "assignments", "station_hours", "station_totals"} & tables)
+    check("opening it again keeps version 2", Database(fresh.path).schema_version() == migrate.V2)
+
+    old = folder / "old.db"
+    with closing(sqlite3.connect(old)) as conn, conn:  # an existing database in the original layout, with a worker
+        conn.execute("CREATE TABLE workers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, code TEXT NOT NULL DEFAULT '')")
+        conn.execute("INSERT INTO workers (name, code) VALUES ('Mirza', '1234')")
+    db = Database(old)
+    check("an existing database is not migrated on opening", db.schema_version() == migrate.V1)
+    check("its workers are untouched", db.load_workers() == [{"id": 1, "name": "Mirza", "code": "1234"}])
+    check("no backups are made on opening", not (folder / "backups").exists())
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         check_worker_methods(v2_database(Path(tmp)))
+    with tempfile.TemporaryDirectory() as tmp:
+        check_database_versions(Path(tmp))
     print("RESULT:", "PASS" if not failures else f"{len(failures)} FAILED")
     return 1 if failures else 0
 

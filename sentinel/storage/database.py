@@ -1,8 +1,11 @@
 """SQLite storage for AI Sentinel: cameras, zones, workers, and the results of each run.
 
 Uses only the standard library. A connection is opened per operation, so one Database object
-can be shared between Streamlit sessions. Schema versions after the original layout are applied by
-hand with sentinel/storage/migrate.py, never on opening; this module works with both layouts.
+can be shared between Streamlit sessions.
+
+Schema versions: a brand-new database file is created directly at the latest version. An existing
+database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
+backs it up first. The worker methods need version 2; everything else works with both layouts.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from pathlib import Path
 from time import time as unix_time
 
 from sentinel.activity.monitor import ActivitySegment
+from sentinel.storage import migrate
 from sentinel.vision.cameras import Camera
 from sentinel.zones.engine import SecurityEvent
 from sentinel.zones.presence import ZoneVisitRecord
@@ -134,6 +138,7 @@ class Database:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        brand_new = not self.path.exists() or self.path.stat().st_size == 0
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")  # pages can read while the service writes
             conn.executescript(_SCHEMA)
@@ -151,6 +156,22 @@ class Database:
             ):
                 if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        if brand_new:
+            self._bring_new_database_to_v2()
+
+    def _bring_new_database_to_v2(self) -> None:
+        """Apply the migrations to a database created just now (it holds no data, so no backup)."""
+        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row  # what the migration functions expect
+        try:
+            if migrate.version(conn) == migrate.V1:
+                try:
+                    migrate.migrate_to_v2(conn)
+                except (migrate.MigrationError, sqlite3.Error):
+                    if migrate.version(conn) != migrate.V2:  # not another process creating it at the same time
+                        raise
+        finally:
+            conn.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
