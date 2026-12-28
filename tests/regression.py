@@ -40,7 +40,7 @@ from sentinel.zones.engine import EventEngine, ZoneDef  # noqa: E402
 from sentinel.monitoring.pipeline import process_video  # noqa: E402
 from sentinel.vision.video import get_video_metadata  # noqa: E402
 from sentinel.workforce import Schedule, StationMonitor, join_visits  # noqa: E402
-from sentinel.zones.analytics import find_movements, summarize_zones  # noqa: E402
+from sentinel.zones.analytics import summarize_zones  # noqa: E402
 
 BASELINE_DIR = ROOT / "tests" / "baseline"
 VIDEOS = ROOT / "videos"
@@ -154,7 +154,6 @@ def run_case(name: str, spec: dict, models: dict) -> dict:
                 path = Path(event.snapshot_path)
                 snapshots.append([path.name, _digest(path.read_bytes())])
 
-        names = {zone.zone_id: zone.name for zone in engine.zones}
         output = {
             "case": name,
             "spec": spec,
@@ -200,10 +199,6 @@ def run_case(name: str, spec: dict, models: dict) -> dict:
                 "presences": [
                     [p.visit_no, p.track_ids, p.zone_name, p.entry_s, p.exit_s, p.end_reason]
                     for p in join_visits(engine.visits)
-                ],
-                "movements": [
-                    [m.track_id, names[m.from_zone_id], names[m.to_zone_id], m.left_s, m.arrived_s]
-                    for m in find_movements(engine.visits)
                 ],
                 "people": summarize_people(monitor.segments) if monitor else [],
                 "zone_activity": summarize_zone_activity(monitor.segments, engine.visits, last_t) if monitor else {},

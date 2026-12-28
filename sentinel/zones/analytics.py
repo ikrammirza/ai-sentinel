@@ -1,33 +1,16 @@
-"""Zone analytics for AI Sentinel: occupancy, time per zone and movement between zones.
+"""Zone analytics for AI Sentinel: occupancy and time per zone.
 
 Pure calculations on the visit records kept by event_engine.EventEngine. No Streamlit, model
 or database code. All times are VIDEO seconds.
 
 "People" here means ByteTrack IDs. If a person is lost and gets a new ID, their time is split
-over two IDs and the movement between the two is not seen.
+over two IDs.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from sentinel.zones.engine import ZoneDef
 from sentinel.zones.presence import END_RUN, ZoneVisitRecord
-
-
-@dataclass(frozen=True)
-class Movement:
-    """One person going from one zone to a different one."""
-
-    track_id: int
-    from_zone_id: str
-    to_zone_id: str
-    left_s: float
-    arrived_s: float
-
-    @property
-    def travel_s(self) -> float:
-        return max(0.0, self.arrived_s - self.left_s)  # 0 when the zones overlap
 
 
 def peak_occupancy(visits: list[ZoneVisitRecord]) -> int:
@@ -71,55 +54,3 @@ def summarize_zones(zones: list[ZoneDef], visits: list[ZoneVisitRecord], now_s: 
             }
         )
     return summary
-
-
-def find_movements(visits: list[ZoneVisitRecord]) -> list[Movement]:
-    """Zone-to-zone movements, in order of arrival.
-
-    The origin of a visit is the zone the same person left most recently. Zones may overlap:
-    stepping into a small zone inside a larger one is not a movement, because the person has
-    not left the larger zone. Leaving a zone and returning to it is not a movement either.
-    """
-    by_track: dict[int, list[ZoneVisitRecord]] = {}
-    for visit in visits:
-        by_track.setdefault(visit.track_id, []).append(visit)
-
-    movements: list[Movement] = []
-    for track_id, items in by_track.items():
-        for target in items:
-            target_end = float("inf") if target.still_inside else target.exit_s
-            origins = [
-                visit
-                for visit in items
-                if visit is not target
-                and not visit.still_inside
-                and visit.entry_s < target.entry_s
-                and visit.exit_s <= target_end
-            ]
-            if not origins:
-                continue
-            origin = max(origins, key=lambda visit: (visit.exit_s, visit.entry_s))
-            if origin.zone_id != target.zone_id:
-                movements.append(
-                    Movement(track_id, origin.zone_id, target.zone_id, origin.exit_s, target.entry_s)
-                )
-    movements.sort(key=lambda move: (move.arrived_s, move.track_id))
-    return movements
-
-
-def summarize_movements(movements: list[Movement]) -> list[dict]:
-    """Count movements per (from, to) pair, most frequent first."""
-    pairs: dict[tuple[str, str], list[Movement]] = {}
-    for move in movements:
-        pairs.setdefault((move.from_zone_id, move.to_zone_id), []).append(move)
-    rows = [
-        {
-            "from_zone_id": origin,
-            "to_zone_id": target,
-            "count": len(items),
-            "average_travel_s": sum(move.travel_s for move in items) / len(items),
-        }
-        for (origin, target), items in pairs.items()
-    ]
-    rows.sort(key=lambda row: -row["count"])
-    return rows

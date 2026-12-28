@@ -74,7 +74,7 @@ from sentinel.vision.video import (
     validate_video,
 )
 from sentinel.workforce import Schedule, StationMonitor, join_visits
-from sentinel.zones.analytics import find_movements, summarize_movements, summarize_zones
+from sentinel.zones.analytics import summarize_zones
 
 BASE_DIR = Path(__file__).resolve().parent
 VIDEOS_DIR = BASE_DIR / "videos"
@@ -579,11 +579,11 @@ def render_live_stats(ui: dict, stats: dict) -> None:
 
 
 def render_zone_analytics(container, engine, now_s: float, allow_download: bool = False) -> None:
-    """Show occupancy and time per zone, and movements between zones."""
+    """Show occupancy and time per zone."""
     with container.container():
         st.markdown("#### Zone analytics")
         if engine is None or not engine.zones:
-            st.caption("Occupancy, time per zone and movements appear here during analysis.")
+            st.caption("Occupancy and time per zone appear here during analysis.")
             return
 
         st.dataframe(
@@ -606,28 +606,6 @@ def render_zone_analytics(container, engine, now_s: float, allow_download: bool 
             hide_index=True,
             use_container_width=True,
         )
-
-        names = {zone.zone_id: zone.name for zone in engine.zones}
-        movements = find_movements(engine.visits)
-        st.markdown("**Movement between zones**")
-        if movements:
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "From": names[row["from_zone_id"]],
-                            "To": names[row["to_zone_id"]],
-                            "Times": row["count"],
-                            "Average travel (s)": round(row["average_travel_s"], 1),
-                        }
-                        for row in summarize_movements(movements)
-                    ]
-                ),
-                hide_index=True,
-                use_container_width=True,
-            )
-        else:
-            st.caption("Nobody has moved from one zone to another yet.")
 
         if not allow_download or not engine.visits:
             return
