@@ -5,8 +5,8 @@ can be shared between Streamlit sessions.
 
 Schema versions: a brand-new database file is created directly at the latest version. An existing
 database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
-backs it up first. The worker methods need version 2, the zone methods version 3 and the
-monitoring session methods version 4.
+backs it up first. The worker methods need version 2, the zone methods version 3, the
+monitoring session methods version 4 and the identity methods version 5.
 """
 
 from __future__ import annotations
@@ -105,6 +105,42 @@ class SessionZone:
     color: str
     work_profile: str
     worker_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class IdentityLink:
+    """Track track_id of a session is this worker (None: not a worker) from from_s until to_s."""
+
+    id: int
+    session_id: int
+    track_id: int
+    worker_id: int | None
+    worker_name: str | None
+    worker_code: str | None
+    from_s: float
+    to_s: float | None  # None: until the track ends
+    source: str  # manual, handover or reid
+    status: str  # confirmed, suggested or rejected
+    created_at: str  # UTC
+    superseded_at: str | None  # set when a later correction replaced this link
+    note: str | None
+
+    @property
+    def current(self) -> bool:
+        return self.superseded_at is None
+
+    def covers(self, t: float) -> bool:
+        return self.from_s <= t and (self.to_s is None or t < self.to_s)
+
+    @property
+    def label(self) -> str:
+        """Text for the picture: ASCII only, because the video font has no other letters."""
+        if self.worker_id is None:
+            return "Not a worker"
+        name, code = self.worker_name or "", self.worker_code or ""
+        if name.isascii() and code.isascii():
+            return f"{name} ({code})"
+        return code if code.isascii() else f"Worker {self.worker_id}"
 
 
 @dataclass(frozen=True)
@@ -816,6 +852,140 @@ class Database:
                 raise SessionError("Stop this session before deleting it.")
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))  # facts go with it
             return session["video_path"]
+
+    # ---------- identity (version 5) ----------
+    def track_links(self, session_id: int, include_superseded: bool = False) -> list[IdentityLink]:
+        """The session's identity links by track and time; current ones only unless asked."""
+        query = _LINK_SELECT + " WHERE l.session_id = ?"
+        if not include_superseded:
+            query += " AND l.superseded_at IS NULL"
+        with self._connect() as conn:
+            rows = conn.execute(query + " ORDER BY l.track_id, l.from_s, l.id", (session_id,)).fetchall()
+        return [_link(row) for row in rows]
+
+    def assign_track(
+        self, session_id: int, track_id: int, worker_id: int | None, from_s: float = 0.0, note: str | None = None
+    ) -> int:
+        """Confirm that a tracked person is this worker (None: not a worker) from from_s until the track
+        ends. Earlier links of the track from that moment on are superseded; a link that started earlier
+        keeps its part before from_s. Refused for archived workers, and when the worker is already
+        linked to another person of this session who was visible at the same time."""
+        from_s = max(0.0, float(from_s))
+        with self._connect() as conn:
+            _require_session(conn, session_id)
+            if worker_id is not None:
+                worker = conn.execute("SELECT name, active FROM workers WHERE id = ?", (worker_id,)).fetchone()
+                if worker is None:
+                    raise SessionError("This worker no longer exists. Reload the page.")
+                if not worker["active"]:
+                    raise SessionError(f"{worker['name']} is archived and cannot be assigned. Restore them on the Workers page first.")
+                clash = _identity_clash(conn, session_id, track_id, worker_id, from_s)
+                if clash is not None:
+                    other, at_s = clash
+                    raise SessionError(
+                        f"{worker['name']} is already Person {other}, who was in view at the same time "
+                        f"(at {at_s:.1f} s of the session). One worker cannot be two people at once: unassign "
+                        f"Person {other} first, or assign from a later moment."
+                    )
+            link_id = conn.execute(
+                "INSERT INTO identity_links (session_id, track_id, worker_id, from_s, source, status, note) "
+                "VALUES (?, ?, ?, ?, 'manual', 'confirmed', ?)",
+                (session_id, track_id, worker_id, from_s, note),
+            ).lastrowid
+            _cut_links(conn, session_id, track_id, from_s, link_id)
+            return link_id
+
+    def unassign_track(self, session_id: int, track_id: int, from_s: float = 0.0) -> int:
+        """Remove the track's identity from from_s on (the history is kept). Returns how many links changed."""
+        with self._connect() as conn:
+            _require_session(conn, session_id)
+            return _cut_links(conn, session_id, track_id, max(0.0, float(from_s)), None)
+
+    def identity_labels(self, session_id: int, t: float) -> dict[int, str]:
+        """track_id -> picture label for the confirmed links that cover session time t."""
+        return {
+            link.track_id: link.label
+            for link in self.track_links(session_id)
+            if link.status == "confirmed" and link.covers(t)
+        }
+
+    def worker_link_sessions(self, worker_id: int) -> int:
+        """In how many sessions the worker has current identity links (for the delete warning)."""
+        with self._connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity_links'").fetchone():
+                return 0
+            return conn.execute(
+                "SELECT COUNT(DISTINCT session_id) FROM identity_links WHERE worker_id = ? AND superseded_at IS NULL",
+                (worker_id,),
+            ).fetchone()[0]
+
+
+# ---------- identity helpers ----------
+_LINK_SELECT = (
+    "SELECT l.*, w.name AS worker_name, w.code AS worker_code FROM identity_links l "
+    "LEFT JOIN workers w ON w.id = l.worker_id"
+)
+
+
+def _link(row: sqlite3.Row) -> IdentityLink:
+    return IdentityLink(
+        row["id"], row["session_id"], row["track_id"], row["worker_id"], row["worker_name"], row["worker_code"],
+        row["from_s"], row["to_s"], row["source"], row["status"], row["created_at"], row["superseded_at"], row["note"],
+    )
+
+
+def _cut_links(conn: sqlite3.Connection, session_id: int, track_id: int, from_s: float, replaced_by: int | None) -> int:
+    """Supersede the track's current links from from_s on. A link that started before from_s is
+    replaced by a copy that ends at from_s, so its earlier part stays attributed."""
+    rows = conn.execute(
+        "SELECT * FROM identity_links WHERE session_id = ? AND track_id = ? AND superseded_at IS NULL "
+        "AND (to_s IS NULL OR to_s > ?) AND id IS NOT ?",
+        (session_id, track_id, from_s, replaced_by),
+    ).fetchall()
+    now = _utc_now()
+    for row in rows:
+        conn.execute(
+            "UPDATE identity_links SET superseded_at = ?, superseded_by = ? WHERE id = ?", (now, replaced_by, row["id"])
+        )
+        if row["from_s"] < from_s:
+            conn.execute(
+                "INSERT INTO identity_links (session_id, track_id, worker_id, from_s, to_s, source, confidence, "
+                "status, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, track_id, row["worker_id"], row["from_s"], from_s, row["source"], row["confidence"],
+                 row["status"], row["note"]),
+            )
+    return len(rows)
+
+
+def _visible(conn: sqlite3.Connection, session_id: int, track_id: int, lo: float, hi: float | None) -> list[tuple[float, float]]:
+    """The track's visible periods, clipped to lo..hi (hi None: no end)."""
+    top = float("inf") if hi is None else hi
+    rows = conn.execute(
+        "SELECT start_s, end_s FROM track_segments WHERE session_id = ? AND track_id = ? AND end_s >= ? AND start_s < ?",
+        (session_id, track_id, lo, top),
+    ).fetchall()
+    return [(max(r["start_s"], lo), min(r["end_s"], top)) for r in rows]
+
+
+def _identity_clash(
+    conn: sqlite3.Connection, session_id: int, track_id: int, worker_id: int, from_s: float
+) -> tuple[int, float] | None:
+    """(other track, time) when the worker's current link to another track of the session covers a
+    moment at which both tracks were visible, else None."""
+    mine = _visible(conn, session_id, track_id, from_s, None)
+    if not mine:
+        return None
+    others = conn.execute(
+        "SELECT track_id, from_s, to_s FROM identity_links WHERE session_id = ? AND worker_id = ? "
+        "AND superseded_at IS NULL AND status = 'confirmed' AND track_id <> ?",
+        (session_id, worker_id, track_id),
+    ).fetchall()
+    for other in others:
+        for start, end in _visible(conn, session_id, other["track_id"], other["from_s"], other["to_s"]):
+            for my_start, my_end in mine:
+                if max(start, my_start) <= min(end, my_end):
+                    return other["track_id"], max(start, my_start)
+    return None
 
 
 # ---------- session helpers ----------
