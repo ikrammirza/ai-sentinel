@@ -5,7 +5,7 @@ can be shared between Streamlit sessions.
 
 Schema versions: a brand-new database file is created directly at the latest version. An existing
 database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
-backs it up first. The worker methods need version 2; everything else works with both layouts.
+backs it up first. The worker methods need version 2 and the zone methods version 3.
 """
 
 from __future__ import annotations
@@ -157,18 +157,18 @@ class Database:
                 if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         if brand_new:
-            self._bring_new_database_to_v2()
+            self._bring_new_database_up_to_date()
 
-    def _bring_new_database_to_v2(self) -> None:
+    def _bring_new_database_up_to_date(self) -> None:
         """Apply the migrations to a database created just now (it holds no data, so no backup)."""
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row  # what the migration functions expect
         try:
             if migrate.version(conn) == migrate.V1:
                 try:
-                    migrate.migrate_to_v2(conn)
+                    migrate.upgrade(conn)
                 except (migrate.MigrationError, sqlite3.Error):
-                    if migrate.version(conn) != migrate.V2:  # not another process creating it at the same time
+                    if migrate.version(conn) != migrate.LATEST:  # not another process creating it at the same time
                         raise
         finally:
             conn.close()
