@@ -436,6 +436,9 @@ CREATE TABLE sessions (
     fps REAL,
     frame_w INTEGER,
     frame_h INTEGER,
+    people INTEGER NOT NULL DEFAULT 0,
+    analysis_fps REAL NOT NULL DEFAULT 0,
+    updated_at TEXT,
     error TEXT,
     ended_at TEXT
 );

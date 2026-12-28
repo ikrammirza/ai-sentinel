@@ -109,6 +109,7 @@ REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person he
 LIVE_DIR = BASE_DIR / "outputs" / "live"  # newest picture of each camera
 CLIP_DIR = BASE_DIR / "outputs" / "clips"  # clips recorded by earlier versions (no longer made)
 BACKGROUND_DIR = BASE_DIR / "outputs" / "backgrounds"  # one picture per camera for drawing zones
+UPLOAD_DIR = BASE_DIR / "outputs" / "uploads"  # uploaded videos, kept until their session is deleted
 SERVICE_LOG = BASE_DIR / "outputs" / "service.log"
 SERVICE_LOCK = BASE_DIR / "outputs" / "service.lock"
 

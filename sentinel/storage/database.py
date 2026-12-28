@@ -5,7 +5,8 @@ can be shared between Streamlit sessions.
 
 Schema versions: a brand-new database file is created directly at the latest version. An existing
 database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
-backs it up first. The worker methods need version 2 and the zone methods version 3.
+backs it up first. The worker methods need version 2, the zone methods version 3 and the
+monitoring session methods version 4.
 """
 
 from __future__ import annotations
@@ -44,6 +45,85 @@ class WorkerError(ValueError):
 
 class ZoneError(ValueError):
     """A zone change that was refused; the message says what to do."""
+
+
+class SessionError(ValueError):
+    """A monitoring session change that was refused; the message says what to do."""
+
+
+# Monitoring sessions (version 4). A video session waits as QUEUED until the runner takes it; a live
+# session starts RUNNING. FINISHED, STOPPED, INTERRUPTED and FAILED are final.
+SESSION_LIVE = "live"
+SESSION_VIDEO = "video"
+SESSION_QUEUED = "queued"
+SESSION_RUNNING = "running"
+SESSION_PAUSED = "paused"
+SESSION_FINISHED = "finished"  # the whole video was processed
+SESSION_STOPPED = "stopped"  # stopped by the operator, or a live connection period that ended
+SESSION_INTERRUPTED = "interrupted"  # the runner stopped while the session was open
+SESSION_FAILED = "failed"
+SESSION_OPEN = (SESSION_QUEUED, SESSION_RUNNING, SESSION_PAUSED)
+SESSION_FINAL = (SESSION_FINISHED, SESSION_STOPPED, SESSION_INTERRUPTED, SESSION_FAILED)
+REQUEST_PAUSE, REQUEST_RESUME, REQUEST_STOP = "pause", "resume", "stop"
+ENTRY_CROSSED, ENTRY_FIRST_SEEN_INSIDE = "crossed", "first_seen_inside"
+
+
+@dataclass(frozen=True)
+class MonitoringSession:
+    id: int
+    camera_id: int
+    camera_name: str
+    kind: str  # SESSION_LIVE or SESSION_VIDEO
+    source_label: str  # the camera name, or the uploaded file's name
+    video_path: str | None
+    frame_step: int  # analyse every Nth frame of a video
+    created_at: str  # UTC
+    started_at: str | None  # local wall-clock time of session second 0, when known
+    wall_clock_known: bool  # False: a video without "Recorded at"; show video time instead
+    status: str
+    requested_state: str | None  # a command waiting for the runner
+    processed_until_s: float
+    duration_s: float | None  # video length; None for live sessions
+    fps: float | None
+    frame_w: int | None
+    frame_h: int | None
+    people: int  # people in view at the last update
+    analysis_fps: float
+    updated_at: str | None  # UTC time of the runner's last update
+    error: str | None
+    ended_at: str | None  # UTC
+
+
+@dataclass(frozen=True)
+class SessionZone:
+    """A zone as it was when its session started."""
+
+    id: int  # session_zones.id: what zone visits refer to
+    zone_id: int | None  # the live zone; None after it was deleted
+    position: int
+    name: str
+    points: list[tuple[float, float]]
+    color: str
+    work_profile: str
+    worker_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class TrackRecord:
+    track_id: int
+    first_s: float
+    last_s: float
+
+
+@dataclass(frozen=True)
+class SegmentRecord:
+    """A period of one track: visible (state ''), a posture, or a movement state."""
+
+    seg_no: int  # numbered per session and kind; a record saved again with its number replaces the old one
+    track_id: int
+    state: str
+    start_s: float
+    end_s: float
 
 
 @dataclass(frozen=True)
@@ -543,6 +623,285 @@ class Database:
                     for a in activities or []
                 ],
             )
+
+    # ---------- monitoring sessions (version 4) ----------
+    def create_video_session(
+        self, camera_id: int, source_label: str, video_path: str, frame_step: int = 1,
+        recorded_at: datetime | None = None,
+    ) -> int:
+        """Queue an uploaded video. recorded_at: local time of the video's first frame, if known."""
+        if frame_step < 1:
+            raise SessionError("Analyse every frame or every Nth frame (N of at least 1).")
+        with self._connect() as conn:
+            _require_camera(conn, camera_id)
+            return conn.execute(
+                "INSERT INTO sessions (camera_id, kind, source_label, video_path, frame_step, started_at, "
+                "wall_clock_known, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    camera_id, SESSION_VIDEO, source_label, video_path, frame_step,
+                    recorded_at.isoformat(timespec="seconds") if recorded_at else None,
+                    int(recorded_at is not None), SESSION_QUEUED,
+                ),
+            ).lastrowid
+
+    def start_live_session(self, camera_id: int, started_at: datetime, frame_w: int, frame_h: int) -> int:
+        """Open a live session (one uninterrupted connection period) and copy the camera's zones."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT name FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+            if row is None:
+                raise SessionError("This camera no longer exists.")
+            session_id = conn.execute(
+                "INSERT INTO sessions (camera_id, kind, source_label, started_at, wall_clock_known, status, "
+                "frame_w, frame_h, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+                (camera_id, SESSION_LIVE, row["name"], started_at.isoformat(timespec="seconds"), SESSION_RUNNING,
+                 frame_w, frame_h, _utc_now()),
+            ).lastrowid
+            _copy_zones(conn, session_id, camera_id)
+            return session_id
+
+    def begin_video_session(
+        self, session_id: int, fps: float, frame_w: int, frame_h: int, duration_s: float | None
+    ) -> None:
+        """The runner opened the video: record its properties, copy the zones, mark it running."""
+        with self._connect() as conn:
+            session = _require_session(conn, session_id)
+            if session["status"] != SESSION_QUEUED:
+                raise SessionError(f"Session {session_id} is {session['status']}, not queued.")
+            conn.execute(
+                "UPDATE sessions SET status = ?, fps = ?, frame_w = ?, frame_h = ?, duration_s = ?, updated_at = ? "
+                "WHERE id = ?",
+                (SESSION_RUNNING, fps, frame_w, frame_h, duration_s, _utc_now(), session_id),
+            )
+            if not conn.execute("SELECT 1 FROM session_zones WHERE session_id = ?", (session_id,)).fetchone():
+                _copy_zones(conn, session_id, session["camera_id"])
+
+    def session_zones(self, session_id: int) -> list[SessionZone]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM session_zones WHERE session_id = ? ORDER BY position", (session_id,)
+            ).fetchall()
+            zones = []
+            for row in rows:
+                workers = tuple(
+                    r[0] for r in conn.execute(
+                        "SELECT worker_id FROM session_zone_workers WHERE session_zone_id = ? ORDER BY worker_id",
+                        (row["id"],),
+                    )
+                )
+                points = [(float(x), float(y)) for x, y in json.loads(row["polygon"])]
+                zones.append(SessionZone(row["id"], row["zone_id"], row["position"], row["name"], points,
+                                         row["color"], row["work_profile"], workers))
+            return zones
+
+    def list_sessions(self, camera_id: int | None = None, limit: int | None = None) -> list[MonitoringSession]:
+        """Newest first."""
+        query = _SESSION_SELECT + (" WHERE s.camera_id = ?" if camera_id is not None else "") + " ORDER BY s.id DESC"
+        params: tuple = (camera_id,) if camera_id is not None else ()
+        if limit is not None:
+            query += " LIMIT ?"
+            params += (limit,)
+        with self._connect() as conn:
+            return [_session(row) for row in conn.execute(query, params)]
+
+    def get_session(self, session_id: int) -> MonitoringSession | None:
+        with self._connect() as conn:
+            row = conn.execute(_SESSION_SELECT + " WHERE s.id = ?", (session_id,)).fetchone()
+        return _session(row) if row else None
+
+    def next_queued_video(self) -> MonitoringSession | None:
+        """The oldest queued video session: videos are processed one at a time, in order."""
+        with self._connect() as conn:
+            row = conn.execute(
+                _SESSION_SELECT + " WHERE s.kind = ? AND s.status = ? ORDER BY s.id LIMIT 1",
+                (SESSION_VIDEO, SESSION_QUEUED),
+            ).fetchone()
+        return _session(row) if row else None
+
+    def request_session(self, session_id: int, request: str) -> None:
+        """Ask the runner to pause, resume or stop a session. A queued session is stopped at once."""
+        if request not in (REQUEST_PAUSE, REQUEST_RESUME, REQUEST_STOP):
+            raise SessionError(f"Unknown request {request!r}.")
+        with self._connect() as conn:
+            session = _require_session(conn, session_id)
+            status = session["status"]
+            if status in SESSION_FINAL:
+                raise SessionError(f"This session has already ended ({status}).")
+            if request == REQUEST_STOP and status == SESSION_QUEUED:
+                conn.execute(
+                    "UPDATE sessions SET status = ?, requested_state = NULL, ended_at = ? WHERE id = ?",
+                    (SESSION_STOPPED, _utc_now(), session_id),
+                )
+                return
+            if request == REQUEST_PAUSE and status != SESSION_RUNNING:
+                raise SessionError("Only a running session can be paused.")
+            if request == REQUEST_RESUME and status != SESSION_PAUSED:
+                raise SessionError("Only a paused session can be resumed.")
+            if request in (REQUEST_PAUSE, REQUEST_RESUME) and session["kind"] != SESSION_VIDEO:
+                raise SessionError("Live sessions cannot be paused; stop the camera instead.")
+            conn.execute("UPDATE sessions SET requested_state = ? WHERE id = ?", (request, session_id))
+
+    def take_session_request(self, session_id: int) -> str | None:
+        """For the runner: return the waiting command, if any, and clear it."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT requested_state FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row is None:
+                return REQUEST_STOP  # deleted while running
+            if row["requested_state"]:
+                conn.execute("UPDATE sessions SET requested_state = NULL WHERE id = ?", (session_id,))
+            return row["requested_state"]
+
+    def set_session_status(self, session_id: int, status: str, error: str | None = None) -> None:
+        """For the runner. A final status also records when the session ended."""
+        if status not in SESSION_OPEN + SESSION_FINAL:
+            raise SessionError(f"Unknown session status {status!r}.")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET status = ?, error = COALESCE(?, error), updated_at = ?, "
+                "ended_at = CASE WHEN ? THEN ? ELSE ended_at END WHERE id = ?",
+                (status, error, _utc_now(), int(status in SESSION_FINAL), _utc_now(), session_id),
+            )
+
+    def interrupt_open_sessions(self) -> int:
+        """For the runner when it starts: sessions left running or paused by an earlier runner end as
+        INTERRUPTED with their results so far. Queued videos stay queued."""
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE sessions SET status = ?, requested_state = NULL, ended_at = COALESCE(updated_at, ?) "
+                "WHERE status IN (?, ?)",
+                (SESSION_INTERRUPTED, _utc_now(), SESSION_RUNNING, SESSION_PAUSED),
+            ).rowcount
+
+    def save_session_progress(
+        self,
+        session_id: int,
+        processed_until_s: float,
+        people: int,
+        analysis_fps: float,
+        tracks: list[TrackRecord],
+        visible: list[SegmentRecord],
+        visits: list[ZoneVisitRecord],
+        postures: list[SegmentRecord],
+        motions: list[SegmentRecord],
+    ) -> None:
+        """Store what changed since the last save. Records saved again replace the earlier copy, so
+        open periods can be saved repeatedly as they grow. A visit's zone_id is the session zone id."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET processed_until_s = ?, people = ?, analysis_fps = ?, updated_at = ? WHERE id = ?",
+                (processed_until_s, people, analysis_fps, _utc_now(), session_id),
+            )
+            conn.executemany(
+                "INSERT INTO tracks VALUES (?, ?, ?, ?) ON CONFLICT (session_id, track_id) DO UPDATE SET "
+                "first_s = min(first_s, excluded.first_s), last_s = max(last_s, excluded.last_s)",
+                [(session_id, t.track_id, t.first_s, t.last_s) for t in tracks],
+            )
+            for table, column, records in (
+                ("track_segments", None, visible),
+                ("posture_segments", "posture", postures),
+                ("motion_segments", "state", motions),
+            ):
+                if column is None:
+                    rows = [(session_id, r.seg_no, r.track_id, r.start_s, r.end_s) for r in records]
+                    conn.executemany(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?, ?, ?)", rows)
+                else:
+                    rows = [(session_id, r.seg_no, r.track_id, r.state, r.start_s, r.end_s) for r in records]
+                    conn.executemany(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?, ?, ?, ?)", rows)
+            conn.executemany(
+                "INSERT OR REPLACE INTO zone_visits VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        session_id, v.visit_no, v.track_id, int(v.zone_id), v.entry_s, v.exit_s,
+                        ENTRY_FIRST_SEEN_INSIDE if v.appeared_inside else ENTRY_CROSSED, v.end_reason,
+                    )
+                    for v in visits
+                ],
+            )
+
+    def session_facts(self, session_id: int) -> dict[str, list[dict]]:
+        """Everything recorded for a session, for the Monitoring page: tracks, visible, visits
+        (with the zone name), postures and motions, each as a list of plain rows in time order."""
+        with self._connect() as conn:
+            def rows(query: str) -> list[dict]:
+                return [dict(r) for r in conn.execute(query, (session_id,))]
+
+            return {
+                "tracks": rows("SELECT track_id, first_s, last_s FROM tracks WHERE session_id = ? ORDER BY track_id"),
+                "visible": rows(
+                    "SELECT seg_no, track_id, start_s, end_s FROM track_segments WHERE session_id = ? ORDER BY start_s"
+                ),
+                "visits": rows(
+                    "SELECT v.visit_no, v.track_id, v.session_zone_id, z.name AS zone_name, v.entry_s, v.exit_s, "
+                    "v.entry_kind, v.end_reason FROM zone_visits v JOIN session_zones z ON z.id = v.session_zone_id "
+                    "WHERE v.session_id = ? ORDER BY v.entry_s"
+                ),
+                "postures": rows(
+                    "SELECT seg_no, track_id, posture, start_s, end_s FROM posture_segments WHERE session_id = ? "
+                    "ORDER BY start_s"
+                ),
+                "motions": rows(
+                    "SELECT seg_no, track_id, state, start_s, end_s FROM motion_segments WHERE session_id = ? "
+                    "ORDER BY start_s"
+                ),
+            }
+
+    def delete_session(self, session_id: int) -> str | None:
+        """Delete a session that has ended, with everything recorded for it. Returns its uploaded video
+        path, if any, for the caller to delete the file."""
+        with self._connect() as conn:
+            session = _require_session(conn, session_id)
+            if session["status"] not in SESSION_FINAL and session["status"] != SESSION_QUEUED:
+                raise SessionError("Stop this session before deleting it.")
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))  # facts go with it
+            return session["video_path"]
+
+
+# ---------- session helpers ----------
+_SESSION_SELECT = "SELECT s.*, c.name AS camera_name FROM sessions s JOIN cameras c ON c.id = s.camera_id"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _session(row: sqlite3.Row) -> MonitoringSession:
+    return MonitoringSession(
+        row["id"], row["camera_id"], row["camera_name"], row["kind"], row["source_label"], row["video_path"],
+        row["frame_step"], row["created_at"], row["started_at"], bool(row["wall_clock_known"]), row["status"],
+        row["requested_state"], row["processed_until_s"], row["duration_s"], row["fps"], row["frame_w"],
+        row["frame_h"], row["people"], row["analysis_fps"], row["updated_at"], row["error"], row["ended_at"],
+    )
+
+
+def _require_session(conn: sqlite3.Connection, session_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise SessionError("This session no longer exists. It may have been deleted in another window; reload the page.")
+    return row
+
+
+def _require_camera(conn: sqlite3.Connection, camera_id: int) -> None:
+    if not conn.execute("SELECT 1 FROM cameras WHERE id = ?", (camera_id,)).fetchone():
+        raise SessionError("This camera no longer exists. Reload the page.")
+
+
+def _copy_zones(conn: sqlite3.Connection, session_id: int, camera_id: int) -> None:
+    """Copy the camera's active zones and their assigned workers into the session."""
+    zones = conn.execute(
+        "SELECT id, name, polygon, color, work_profile FROM zones WHERE camera_id = ? AND active = 1 "
+        "ORDER BY position, id",
+        (camera_id,),
+    ).fetchall()
+    for position, zone in enumerate(zones):
+        session_zone_id = conn.execute(
+            "INSERT INTO session_zones (session_id, zone_id, position, name, polygon, color, work_profile) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_id, zone["id"], position, zone["name"], zone["polygon"], zone["color"], zone["work_profile"]),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO session_zone_workers (session_zone_id, worker_id) "
+            "SELECT ?, worker_id FROM zone_workers WHERE zone_id = ?",
+            (session_zone_id, zone["id"]),
+        )
 
 
 # ---------- zone helpers ----------
