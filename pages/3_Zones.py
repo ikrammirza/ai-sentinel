@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sentinel import config
 from sentinel.storage.database import Database, WorkerError, Zone, ZoneError
-from sentinel.storage.migrate import LATEST
+from sentinel.storage.migrate import V3
 from sentinel.ui.theme import CUSTOM_CSS
 from sentinel.ui.zone_editor import click_id, click_point, draw_zone_editor
 from sentinel.vision.cameras import Camera, CameraError, grab_picture
@@ -42,7 +42,7 @@ st.title("Zones")
 
 db = Database(config.DB_PATH)
 
-if db.schema_version() < LATEST:
+if db.schema_version() < V3:  # zones by id and worker assignments
     st.warning(
         "This page needs the updated database layout. Stop the app and the camera service, then run "
         "this command in the project folder:"
