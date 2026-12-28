@@ -53,19 +53,17 @@ from sentinel.zones.engine import (
     EVENT_UNDERSTAFFED,
     EventEngine,
     ZoneDef,
-    draw_zone_overlay,
     format_timestamp,
-    hex_to_bgr,
 )
 from sentinel.zones.geometry import (
     ZoneConfigError,
     parse_polygon_text,
     polygon_to_pixels,
     polygon_to_text,
-    validate_polygon,
 )
 from sentinel.monitoring.pipeline import process_video
 from sentinel.ui.theme import CUSTOM_CSS
+from sentinel.ui.zone_editor import check_zones, click_id, click_point, draw_zone_editor, zone_polygon_problem
 from sentinel.vision.video import (
     SUPPORTED_EXTENSIONS,
     VideoProcessingError,
@@ -383,32 +381,6 @@ if "zones" not in st.session_state:
         zones_load_defaults()
 
 
-def zone_polygon_problem(zone: dict) -> str | None:
-    try:
-        validate_polygon(zone["points"])
-        return None
-    except ZoneConfigError as exc:
-        return str(exc)
-
-
-def check_zones(zones: list[dict]) -> list[str]:
-    """Return readable problems that must be fixed before analysis can start."""
-    problems: list[str] = []
-    seen_names: set[str] = set()
-    for zone in zones:
-        name = zone["name"].strip()
-        label = name or "(unnamed zone)"
-        if not name:
-            problems.append("A zone has no name.")
-        elif name.lower() in seen_names:
-            problems.append(f"The zone name '{name}' is used more than once.")
-        seen_names.add(name.lower())
-        polygon_problem = zone_polygon_problem(zone)
-        if polygon_problem:
-            problems.append(f"{label}: {polygon_problem}")
-    return problems
-
-
 @st.cache_resource(show_spinner="Loading YOLOv8n (the first run downloads the weights)...")
 def get_model():
     """Load YOLO once per server process; never called inside the frame loop's body."""
@@ -429,37 +401,6 @@ def to_display_rgb(frame_bgr):
             frame_bgr, (DISPLAY_MAX_WIDTH, int(height * scale)), interpolation=cv2.INTER_AREA
         )
     return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-
-
-def draw_zone_editor(frame_bgr, zones: list[dict], selected_id: str | None):
-    """Draw ALL zones in their colours; the selected zone is emphasised and shows numbered corners."""
-    height, width = frame_bgr.shape[:2]
-    ordered = [z for z in zones if z["id"] != selected_id] + [z for z in zones if z["id"] == selected_id]
-    for zone in ordered:
-        if not zone["points"]:
-            continue
-        color = hex_to_bgr(zone["color"])
-        is_selected = zone["id"] == selected_id
-        pixels = polygon_to_pixels(zone["points"], width, height)
-
-        if len(pixels) >= 3:
-            draw_zone_overlay(
-                frame_bgr, pixels, zone["name"].strip() or "Unnamed zone",
-                color_bgr=color, inside_count=None, emphasis=is_selected,
-            )
-        elif len(pixels) == 2:
-            cv2.polylines(frame_bgr, [pixels.reshape(-1, 1, 2)], False, color, 2, cv2.LINE_AA)
-
-        if is_selected:
-            for number, (x, y) in enumerate(pixels, start=1):
-                center = (int(x), int(y))
-                cv2.circle(frame_bgr, center, 6, (255, 255, 255), cv2.FILLED, cv2.LINE_AA)
-                cv2.circle(frame_bgr, center, 6, color, 2, cv2.LINE_AA)
-                cv2.putText(
-                    frame_bgr, str(number), (center[0] + 9, center[1] - 9),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
-                )
-    return frame_bgr
 
 
 def record_frame(stats, detections, infer_ms, frame_idx, total_frames, elapsed_s, display_rgb):
@@ -1135,17 +1076,11 @@ with zone_left:
                 "shape (at least 3). All zones are shown; the selected one has numbered corners."
             )
 
-        # The component keeps returning its last click on later reruns, so each click is
-        # identified by its time stamp and position and is only added once.
+        # Each click is used only once (see click_id).
         if click is not None and selected_zone is not None:
-            click_id = (click.get("unix_time"), click.get("x"), click.get("y"))
-            if click_id != st.session_state.zone_last_click:
-                st.session_state.zone_last_click = click_id
-                shown_w = click.get("width") or canvas_w
-                shown_h = click.get("height") or canvas_h
-                norm_x = min(max(click["x"] / max(shown_w - 1, 1), 0.0), 1.0)
-                norm_y = min(max(click["y"] / max(shown_h - 1, 1), 0.0), 1.0)
-                selected_zone["points"] = [*selected_zone["points"], (round(norm_x, 3), round(norm_y, 3))]
+            if click_id(click) != st.session_state.zone_last_click:
+                st.session_state.zone_last_click = click_id(click)
+                selected_zone["points"] = [*selected_zone["points"], click_point(click, canvas_w, canvas_h)]
                 st.session_state.zone_text_dirty.add(selected_zone["id"])
                 st.rerun()  # redraw the polygon and refresh the sidebar text box
     else:
