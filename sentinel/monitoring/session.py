@@ -12,6 +12,7 @@ Tracker IDs belong to one session; they are never worker identities.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -21,6 +22,7 @@ import numpy as np
 from sentinel import config
 from sentinel.activity.monitor import ActivityMonitor
 from sentinel.monitoring.pipeline import FrameResult, process_frame
+from sentinel.storage import migrate
 from sentinel.storage.database import Database, SegmentRecord, SessionZone, TrackRecord
 from sentinel.vision.detector import DEFAULT_IMGSZ
 from sentinel.zones.engine import EventEngine, ZoneDef
@@ -109,12 +111,21 @@ class SessionRecorder:
         self.imgsz = config.LIVE_IMGSZ if live else DEFAULT_IMGSZ
         self.last_t = 0.0
         self.people = 0
+        self.identity = db.schema_version() >= migrate.V5  # worker names on the picture
+        self.labels: dict[int, str] = {}
+        self._labels_read = -1e9
         self._visible, self._visits, self._postures, self._motions = Unsaved(), Unsaved(), Unsaved(), Unsaved()
 
     def process(self, frame: np.ndarray, frame_idx: int, t: float, model) -> FrameResult:
         """Analyse one picture. Call in time order."""
         t = max(self.last_t, t)
-        result = process_frame(frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor)
+        now = time.monotonic()
+        if self.identity and now - self._labels_read >= config.LABEL_REFRESH_S:
+            self._labels_read = now
+            self.labels = self.db.identity_labels(self.session_id, t)
+        result = process_frame(
+            frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor, labels=self.labels
+        )
         self.last_t = t
         self.people = len(result.detections)  # the detector finds people only
         self.visible.update([d["track_id"] for d in result.detections if d.get("track_id") is not None], t)

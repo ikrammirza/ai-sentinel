@@ -137,6 +137,7 @@ OBSERVE_GAP_VIDEO_S = 2.0  # a track missing for longer ends its visible period 
 OBSERVE_GAP_LIVE_S = 3.0  # the same for live cameras, which are analysed less often
 COMMAND_POLL_S = 1.0  # how often the runner reads Pause, Resume and Stop for a video
 VIDEO_SAVE_INTERVAL_S = 5.0  # how often a video session saves its results
+LABEL_REFRESH_S = 2.0  # how often the runner reads worker assignments for the picture labels
 
 # ---------- Snapshots ----------
 SNAPSHOT_KEEP_DAYS = 30  # the monitoring service deletes older alert pictures (0 = keep all)

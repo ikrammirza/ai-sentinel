@@ -81,8 +81,9 @@ def load_model(model_path: str = MODEL_NAME) -> "YOLO":
 def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray:
     """Return a copy of the frame with boxes, class labels and confidence drawn.
 
-    Person detections that carry a 'track_id' are labelled like 'ID 3 PERSON 87%', or
-    'ID 3 SITTING' when they also carry an 'activity'.
+    Person detections that carry a 'track_id' are labelled like 'Person 3 PERSON 87%', or
+    'Person 3 SITTING' when they also carry an 'activity'. A 'name' (the assigned worker, ASCII)
+    replaces 'Person 3'.
     """
     annotated = frame_bgr.copy()
     height, width = annotated.shape[:2]
@@ -100,7 +101,8 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
         track_id = det.get("track_id")
         if det["label"] == "PERSON" and track_id is not None:
             activity = det.get("activity")
-            text = f"ID {track_id} {activity.upper() if activity else text}"
+            who = det.get("name") or f"Person {track_id}"
+            text = f"{who} {activity.upper() if activity else text}"
 
         (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
         pad = 3

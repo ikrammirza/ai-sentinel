@@ -45,11 +45,18 @@ def process_frame(
     conf: float = DEFAULT_CONFIDENCE,
     imgsz: int = DEFAULT_IMGSZ,
     monitor: ActivityMonitor | None = None,
+    labels: dict[int, str] | None = None,
 ) -> FrameResult:
-    """Track, evaluate and annotate one picture. Call in time order for each camera or video."""
+    """Track, evaluate and annotate one picture. Call in time order for each camera or video.
+    labels: track_id -> the assigned worker's name, drawn instead of the track number."""
     started = time.perf_counter()
     detections = track_objects(model, frame, conf, imgsz)
     infer_ms = (time.perf_counter() - started) * 1000.0
+
+    if labels:
+        for det in detections:
+            if det.get("track_id") in labels:
+                det["name"] = labels[det["track_id"]]
 
     if monitor is not None:  # like the zone counts, labels show the previous frame's state
         activities = monitor.current()
