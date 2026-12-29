@@ -261,6 +261,18 @@ How the time is worked out (`sentinel/monitoring/attribution.py`, recalculated w
 
 **Time in a zone is presence in the zone's area, not working time.** It does not show whether the person was working, and no productivity figure is derived from it.
 
+### Telling people apart, and keeping a worker's identity
+
+- **Pictures:** Who is who shows a picture of the selected person (their largest box so far), so you can check that *Person 5* is really the worker before assigning. The runner keeps these in `outputs/live/session_<id>_people/`; deleting a session deletes them.
+- **No body, no person:** with the pose model, a box counts as a person only when at least 3 of the 17 body points are found clearly (`MIN_BODY_POINTS` in `sentinel/vision/tracker.py`). Objects at the picture edge, shadows and many reflections are no longer listed as people.
+- **Short sightings hidden:** people seen for less than 1 s (`SHORT_TRACK_S`) are listed under Who is who only when you tick *Show people seen for less than 1 s*.
+- **Steadier numbers:** monitoring sessions use their own tracker settings (`sentinel/vision/trackers/video.yaml` and `live.yaml`): a person hidden for up to about 5 s keeps their number, and only confident boxes start a new person.
+- **Identity carried over:** when an identified worker is lost and found again under a new number within 5 s, close to where they were last seen (`HANDOVER_GAP_S`, `HANDOVER_MAX_DISTANCE`), the new number gets the same identity, marked *(carried over)*. It is never carried when the match is ambiguous, onto a number you have already corrected or unassigned, or when the worker was in view as someone else at the same time. Correct it like any other identity.
+
+### Worker activity
+
+The session view's **Worker activity** table shows, per identified worker over all the numbers they were tracked under: the camera, the numbers, the visible time, and the time walking, standing, sitting or in an unknown posture. Periods of two numbers that overlap are counted once. Posture is how the body looked; it is not working time.
+
 ---
 
 ## Zone coordinates
@@ -338,6 +350,12 @@ python tests/test_attribution.py
 
 This checks worker zone time: identity splits within a visit, unidentified time never given to a worker, overlapping visits counted once, overlapping zones, and open, finished and interrupted sessions.
 
+```powershell
+python tests/test_people.py
+```
+
+This checks identity carry-over: which later tracker number continues an earlier one, and that a carried identity never overrides the operator, never carries "not a worker" and never makes one worker two people at once.
+
 ### Suggested manual checks
 
 1. Use a fixed-camera clip where a person walks into an area, stays, leaves and returns.
@@ -386,7 +404,7 @@ This checks worker zone time: identity splits within a visit, unidentified time 
 - **One browser session at a time:** the model and tracker are shared across sessions.
 - **Activity:** posture comes from geometric rules, not a trained classifier. It is less reliable when legs are hidden, when the camera looks steeply down, or when it moves. Walking straight towards or away from the camera can be read as standing. The settings are in `config.py`.
 - **Crews:** the camera cannot tell workers apart. Station figures belong to the assigned crew, and to a named person only where one worker is expected. Anyone standing in the zone is counted. "Active" describes presence and movement, not productivity.
-- **Worker zone time:** identities are given per session. A person who gets a new tracker number after being hidden, and every new live session (after a reconnection, at midnight or after a zone change), must be identified again under Who is who; until then that time stays unidentified.
+- **Worker zone time:** identities are given per session. Every new live session (after a reconnection, at midnight or after a zone change) needs the workers identified again. Within a session, an identity is carried over only when the person is found again within a few seconds close to where they were lost; a person who comes back later or elsewhere gets a new number that stays unidentified until assigned. A carried-over identity can be wrong when another person steps into the same place at that moment: check *(carried over)* entries.
 - **Scope:** AI Sentinel does **not** perform fall detection, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
 
 ---

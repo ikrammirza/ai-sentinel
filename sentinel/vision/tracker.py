@@ -1,11 +1,13 @@
 """ByteTrack person tracking for AI Sentinel (Phase 3).
 
-Wraps Ultralytics' built-in tracking: model.track(..., persist=True, tracker="bytetrack.yaml").
+Wraps Ultralytics' built-in tracking: model.track(..., persist=True, tracker=...). Monitoring sessions use
+AI Sentinel's ByteTrack settings in trackers/video.yaml and trackers/live.yaml.
 No Streamlit imports, so it can be reused by later phases.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,7 +23,10 @@ from sentinel.vision.detector import (
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
 
-TRACKER_CONFIG = "bytetrack.yaml"
+TRACKER_CONFIG = "bytetrack.yaml"  # Ultralytics' default settings
+# AI Sentinel's settings for monitoring sessions (see the files for what differs from the default).
+VIDEO_TRACKER_CONFIG = str(Path(__file__).resolve().parent / "trackers" / "video.yaml")
+LIVE_TRACKER_CONFIG = str(Path(__file__).resolve().parent / "trackers" / "live.yaml")
 PERSON_CLASS_ID = 0
 
 # ByteTrack needs low-confidence boxes for its second association stage (this is how
@@ -74,8 +79,10 @@ def track_objects(
     frame_bgr: np.ndarray,
     conf: float = DEFAULT_CONFIDENCE,
     imgsz: int = DEFAULT_IMGSZ,
+    tracker: str = TRACKER_CONFIG,
 ) -> list[dict]:
-    """Detect and track people in one BGR frame (call once per frame, in order).
+    """Detect and track people in one BGR frame (call once per frame, in order). tracker: the
+    tracker settings file; keep it the same for all frames of one model.
 
     Returns person detections whose confidence >= conf. Each detection is a dict with: class_id, label (upper-case),
     confidence (0-1), bbox (x1, y1, x2, y2) and track_id (int, or None when the
@@ -92,7 +99,7 @@ def track_objects(
         results = model.track(
             frame_bgr,
             persist=True,  # keep tracker state between consecutive frames
-            tracker=TRACKER_CONFIG,
+            tracker=tracker,
             conf=min(conf, TRACK_MIN_CONFIDENCE),
             imgsz=imgsz,
             classes=classes,

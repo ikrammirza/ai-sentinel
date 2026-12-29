@@ -26,6 +26,7 @@ from sentinel.monitoring.pipeline import FrameResult, process_frame
 from sentinel.storage import migrate
 from sentinel.storage.database import Database, SegmentRecord, SessionZone, TrackRecord
 from sentinel.vision.detector import DEFAULT_IMGSZ
+from sentinel.vision.tracker import LIVE_TRACKER_CONFIG, VIDEO_TRACKER_CONFIG
 from sentinel.zones.engine import EventEngine, ZoneDef
 from sentinel.zones.geometry import ZoneConfigError
 
@@ -110,6 +111,7 @@ class SessionRecorder:
         )
         self.visible = VisiblePeriods(config.OBSERVE_GAP_LIVE_S if live else config.OBSERVE_GAP_VIDEO_S)
         self.imgsz = config.LIVE_IMGSZ if live else DEFAULT_IMGSZ
+        self.tracker = LIVE_TRACKER_CONFIG if live else VIDEO_TRACKER_CONFIG
         self.last_t = 0.0
         self.people = 0
         self.identity = db.schema_version() >= migrate.V5  # worker names on the picture
@@ -130,7 +132,8 @@ class SessionRecorder:
             self.labels = self.db.identity_labels(self.session_id, t)
         clean = frame.copy()  # the zones are drawn onto frame
         result = process_frame(
-            frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor, labels=self.labels
+            frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor, labels=self.labels,
+            tracker=self.tracker,
         )
         self.gallery.update(clean, result.detections, t)
         self.last_t = t

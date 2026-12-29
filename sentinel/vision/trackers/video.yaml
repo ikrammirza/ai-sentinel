@@ -1,0 +1,13 @@
+# AI Sentinel tracker settings for uploaded videos (every frame, or every Nth, analysed).
+# ByteTrack, as Ultralytics ships it, except:
+# - track_buffer: a lost person is kept for 120 analysed frames (about 4-5 s at 24-30 fps) instead of
+#   30 (about 1 s), so someone hidden for a moment keeps their number;
+# - new_track_thresh: a new person starts only from a box of 0.35 or more, the confidence at which
+#   boxes are shown at all, so weak, flickering boxes do not become people.
+tracker_type: bytetrack
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.35
+track_buffer: 120
+match_thresh: 0.8
+fuse_score: True

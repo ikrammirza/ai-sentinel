@@ -17,7 +17,7 @@ import numpy as np
 from sentinel.activity.monitor import ActivityMonitor
 from sentinel.vision.detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
 from sentinel.zones.engine import EventEngine, SecurityEvent
-from sentinel.vision.tracker import reset_tracking, track_objects
+from sentinel.vision.tracker import TRACKER_CONFIG, reset_tracking, track_objects
 from sentinel.vision.video import VideoProcessingError
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -46,11 +46,12 @@ def process_frame(
     imgsz: int = DEFAULT_IMGSZ,
     monitor: ActivityMonitor | None = None,
     labels: dict[int, str] | None = None,
+    tracker: str = TRACKER_CONFIG,
 ) -> FrameResult:
     """Track, evaluate and annotate one picture. Call in time order for each camera or video.
     labels: track_id -> the assigned worker's name, drawn instead of the track number."""
     started = time.perf_counter()
-    detections = track_objects(model, frame, conf, imgsz)
+    detections = track_objects(model, frame, conf, imgsz, tracker)
     infer_ms = (time.perf_counter() - started) * 1000.0
 
     if labels:
