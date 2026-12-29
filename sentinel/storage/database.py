@@ -901,6 +901,42 @@ class Database:
             _require_session(conn, session_id)
             return _cut_links(conn, session_id, track_id, max(0.0, float(from_s)), None)
 
+    def carry_identities(self, session_id: int, continuations: list[tuple[int, int, float]]) -> list[tuple[int, int, str]]:
+        """Give a later track the identity of the earlier track it continues (see
+        monitoring/people.find_continuations), as a confirmed link with source 'handover'.
+
+        continuations: (earlier track, later track, earlier track's last time), in time order, so chains
+        carry on. Only a worker identity (not "not a worker") is carried, only to a track that has never
+        had a link (an operator's correction or unassignment is never overridden), never for an archived
+        worker, and never when the worker was in view as another person at the same time.
+        Returns (later track, worker id, worker name) for each identity carried."""
+        made: list[tuple[int, int, str]] = []
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+                return made
+            for earlier, later, earlier_last_s in continuations:
+                if conn.execute(
+                    "SELECT 1 FROM identity_links WHERE session_id = ? AND track_id = ?", (session_id, later)
+                ).fetchone():
+                    continue
+                row = conn.execute(
+                    "SELECT l.worker_id, w.name, w.active FROM identity_links l JOIN workers w ON w.id = l.worker_id "
+                    "WHERE l.session_id = ? AND l.track_id = ? AND l.superseded_at IS NULL AND l.status = 'confirmed' "
+                    "AND l.from_s <= ? AND (l.to_s IS NULL OR l.to_s > ?) ORDER BY l.from_s DESC LIMIT 1",
+                    (session_id, earlier, earlier_last_s, earlier_last_s),
+                ).fetchone()
+                if row is None or not row["active"]:
+                    continue
+                if _identity_clash(conn, session_id, later, row["worker_id"], 0.0) is not None:
+                    continue
+                conn.execute(
+                    "INSERT INTO identity_links (session_id, track_id, worker_id, from_s, source, status, note) "
+                    "VALUES (?, ?, ?, 0, 'handover', 'confirmed', ?)",
+                    (session_id, later, row["worker_id"], f"Carried over from Person {earlier}"),
+                )
+                made.append((later, row["worker_id"], row["name"]))
+        return made
+
     def identity_labels(self, session_id: int, t: float) -> dict[int, str]:
         """track_id -> picture label for the confirmed links that cover session time t."""
         return {

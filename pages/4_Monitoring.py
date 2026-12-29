@@ -28,7 +28,7 @@ from sentinel import config
 from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.monitoring import attribution
 from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_zone_times
-from sentinel.monitoring.people import delete_people, person_picture
+from sentinel.monitoring.people import delete_people, find_continuations, load_tracks, person_picture
 from sentinel.storage.database import (
     REQUEST_PAUSE,
     REQUEST_RESUME,
@@ -161,6 +161,8 @@ def session_label(session: MonitoringSession) -> str:
 
 def link_text(session: MonitoringSession, link: IdentityLink, with_range: bool = True) -> str:
     who = "Not a worker" if link.worker_id is None else f"{link.worker_name} ({link.worker_code})"
+    if link.source == "handover":
+        who += " (carried over)"
     if not with_range or (link.from_s == 0 and link.to_s is None):
         return who
     return f"{who} from {moment(session, link.from_s)}" + (f" to {moment(session, link.to_s)}" if link.to_s is not None else "")
@@ -623,6 +625,14 @@ session_view(chosen)
 
 
 # ---------- who is who ----------
+def carry_over(session_id: int) -> str:
+    """Give identified people's later tracker numbers (same person, found again close by) their identity.
+    Returns the people it was carried to, for the message."""
+    continuations = find_continuations(load_tracks(session_id), config.HANDOVER_GAP_S, config.HANDOVER_MAX_DISTANCE)
+    made = db.carry_identities(session_id, continuations) if continuations else []
+    return ", ".join(f"Person {track_id}" for track_id, _, _ in made)
+
+
 @st.fragment(run_every=3)
 def identity_panel(session_id: int) -> None:
     """Say which worker a tracked person is. Refreshed like the session view, so people seen since the
@@ -692,7 +702,9 @@ def identity_panel(session_id: int) -> None:
             st.error(str(exc))
         else:
             who = "not a worker" if worker_id == NOT_A_WORKER else names[worker_id].split(" · ")[0]
-            notify("success", f"Person {track_id} is {who}" + (f" from {moment(session, from_s)}." if from_s else "."))
+            carried = carry_over(session_id)
+            notify("success", f"Person {track_id} is {who}" + (f" from {moment(session, from_s)}." if from_s else ".")
+                   + (f" Carried over to the same person's later numbers: {carried}." if carried else ""))
             state.monitor_identity_version = version + 1
             st.rerun()
     if unassign_col.button("Unassign", width="stretch", disabled=from_s is None or not links.get(track_id),

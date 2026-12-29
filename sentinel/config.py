@@ -105,6 +105,11 @@ ZONE_NAME_MAX = 40
 REJOIN_GAP_S = 10.0  # a lost person who reappears within this time is the same visit...
 REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person heights)
 
+# Identity carry-over: an identified person whose track is lost and who reappears under a new tracker
+# number within this time, close to where they were last seen, keeps their identity ("carried over").
+HANDOVER_GAP_S = 5.0
+HANDOVER_MAX_DISTANCE = 0.75  # box centres at most this many person heights apart
+
 # ---------- Live cameras ----------
 LIVE_DIR = BASE_DIR / "outputs" / "live"  # newest picture of each camera
 CLIP_DIR = BASE_DIR / "outputs" / "clips"  # clips recorded by earlier versions (no longer made)

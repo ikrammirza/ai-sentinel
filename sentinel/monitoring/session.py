@@ -21,7 +21,7 @@ import numpy as np
 
 from sentinel import config
 from sentinel.activity.monitor import ActivityMonitor
-from sentinel.monitoring.people import PeopleGallery
+from sentinel.monitoring.people import PeopleGallery, find_continuations
 from sentinel.monitoring.pipeline import FrameResult, process_frame
 from sentinel.storage import migrate
 from sentinel.storage.database import Database, SegmentRecord, SessionZone, TrackRecord
@@ -124,6 +124,9 @@ class SessionRecorder:
         now = time.monotonic()
         if self.identity and now - self._labels_read >= config.LABEL_REFRESH_S:
             self._labels_read = now
+            continuations = find_continuations(self.gallery.tracks, config.HANDOVER_GAP_S, config.HANDOVER_MAX_DISTANCE)
+            if continuations:  # identified people who reappeared under a new number keep their identity
+                self.db.carry_identities(self.session_id, continuations)
             self.labels = self.db.identity_labels(self.session_id, t)
         clean = frame.copy()  # the zones are drawn onto frame
         result = process_frame(
@@ -178,6 +181,10 @@ class SessionRecorder:
         self.engine.finalize(self.last_t)
         self.people = 0
         self.save(analysis_fps)
+        if self.identity:  # the last reappearances; later assignments are carried over by the Monitoring page
+            continuations = find_continuations(self.gallery.tracks, config.HANDOVER_GAP_S, config.HANDOVER_MAX_DISTANCE)
+            if continuations:
+                self.db.carry_identities(self.session_id, continuations)
         self.db.set_session_status(self.session_id, status, error)
 
 

@@ -51,6 +51,35 @@ def load_tracks(session_id: int) -> dict[int, dict]:
         return {}
 
 
+def find_continuations(tracks: dict[int, dict], gap_s: float, max_distance: float) -> list[tuple[int, int, float]]:
+    """(earlier track, later track, earlier track's last time) for each later track that most likely
+    continues an earlier one: it appeared at most gap_s after the earlier one was last seen, close to
+    where it was (box centres within max_distance box heights), and the match is unambiguous on both
+    sides. Tracks that were seen at the same time are never the same person. In time order."""
+    def centre(box: list[int]) -> tuple[float, float]:
+        return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+    candidates: dict[int, list[int]] = {}
+    for later, b in tracks.items():
+        for earlier, a in tracks.items():
+            if earlier == later or not (a["last_s"] < b["first_s"] <= a["last_s"] + gap_s):
+                continue
+            (ax, ay), (bx, by) = centre(a["last_box"]), centre(b["first_box"])
+            height = max(a["last_box"][3] - a["last_box"][1], b["first_box"][3] - b["first_box"][1], 1)
+            if ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5 <= max_distance * height:
+                candidates.setdefault(later, []).append(earlier)
+    claimed: dict[int, int] = {}  # earlier -> how many later tracks could continue it
+    for earlier_ids in candidates.values():
+        for earlier in earlier_ids:
+            claimed[earlier] = claimed.get(earlier, 0) + 1
+    pairs = [
+        (earlier_ids[0], later, tracks[earlier_ids[0]]["last_s"])
+        for later, earlier_ids in candidates.items()
+        if len(earlier_ids) == 1 and claimed[earlier_ids[0]] == 1
+    ]
+    return sorted(pairs, key=lambda pair: tracks[pair[1]]["first_s"])
+
+
 class PeopleGallery:
     """Collects, for one session, where each track was first and last seen and a picture of it."""
 
