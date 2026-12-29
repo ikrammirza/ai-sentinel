@@ -243,6 +243,26 @@ Changes to cameras, zones or shifts take effect within a few seconds. Each conne
 
 ---
 
+## Worker zone time
+
+Workers are identified by hand; there is no face recognition or automatic recognition. It needs database version 5.
+
+1. Add workers on **Workers**, and assign them to their zones on **Zones**.
+2. On **Monitoring**, open a session (live or uploaded video). Tracked people appear as *Person 7*, *Person 8* and so on.
+3. Under **Who is who**, say which worker a person is: for the whole time they were tracked, or from a moment on when the tracker swapped people. *Not a worker* is also possible. Corrections can be made at any time, also after a video has finished, and the history is kept.
+4. The session view's **Workers in zones** table then shows, for each identified worker and zone: worker name and ID, camera, zone, whether the worker was assigned to that zone when the session started, visits, first entry, last exit, time in the zone and status (*Inside zone*, *Outside zone*, *Session ended*, or *Unknown: exit not recorded* when monitoring stopped while the session was open). The **Zone visits** list shows every visit, split where the person's identity was changed during it.
+
+How the time is worked out (`sentinel/monitoring/attribution.py`, recalculated whenever the page refreshes, nothing extra is stored):
+
+- A visit belongs to a worker only for the part covered by a confirmed identity. Time before a person is identified, or after the identity is removed, stays with *Person N* and is never given to a worker.
+- When the same worker's visits to a zone overlap in time (for example, lost under one tracker number and found under another), the overlap is counted once.
+- A visit still in progress counts up to the moment analysed so far ("so far"). A visit left open by an interrupted session counts up to the last saved moment and says that no exit was recorded.
+- An entry marked *already inside when first seen* may have started earlier than shown; one marked *identity changed here* is when the identity starts, not when the person walked in.
+
+**Time in a zone is presence in the zone's area, not working time.** It does not show whether the person was working, and no productivity figure is derived from it.
+
+---
+
 ## Zone coordinates
 
 Zone corners are stored as **normalized** coordinates, so they work for any video resolution:
@@ -312,6 +332,12 @@ python test_event_engine.py
 
 This feeds simulated tracked people through the event engine and checks: one entry per visit, exit on leaving, re-entry, a single loitering event, timer reset, edge jitter, lost tracks, no-person frames and ignored detections.
 
+```powershell
+python tests/test_attribution.py
+```
+
+This checks worker zone time: identity splits within a visit, unidentified time never given to a worker, overlapping visits counted once, overlapping zones, and open, finished and interrupted sessions.
+
 ### Suggested manual checks
 
 1. Use a fixed-camera clip where a person walks into an area, stays, leaves and returns.
@@ -360,6 +386,7 @@ This feeds simulated tracked people through the event engine and checks: one ent
 - **One browser session at a time:** the model and tracker are shared across sessions.
 - **Activity:** posture comes from geometric rules, not a trained classifier. It is less reliable when legs are hidden, when the camera looks steeply down, or when it moves. Walking straight towards or away from the camera can be read as standing. The settings are in `config.py`.
 - **Crews:** the camera cannot tell workers apart. Station figures belong to the assigned crew, and to a named person only where one worker is expected. Anyone standing in the zone is counted. "Active" describes presence and movement, not productivity.
+- **Worker zone time:** identities are given per session. A person who gets a new tracker number after being hidden, and every new live session (after a reconnection, at midnight or after a zone change), must be identified again under Who is who; until then that time stays unidentified.
 - **Scope:** AI Sentinel does **not** perform fall detection, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
 
 ---
