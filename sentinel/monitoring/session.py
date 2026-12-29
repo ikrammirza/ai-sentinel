@@ -21,6 +21,7 @@ import numpy as np
 
 from sentinel import config
 from sentinel.activity.monitor import ActivityMonitor
+from sentinel.monitoring.people import PeopleGallery
 from sentinel.monitoring.pipeline import FrameResult, process_frame
 from sentinel.storage import migrate
 from sentinel.storage.database import Database, SegmentRecord, SessionZone, TrackRecord
@@ -114,6 +115,7 @@ class SessionRecorder:
         self.identity = db.schema_version() >= migrate.V5  # worker names on the picture
         self.labels: dict[int, str] = {}
         self._labels_read = -1e9
+        self.gallery = PeopleGallery(session_id)  # a picture of each person, for Who is who
         self._visible, self._visits, self._postures, self._motions = Unsaved(), Unsaved(), Unsaved(), Unsaved()
 
     def process(self, frame: np.ndarray, frame_idx: int, t: float, model) -> FrameResult:
@@ -123,9 +125,11 @@ class SessionRecorder:
         if self.identity and now - self._labels_read >= config.LABEL_REFRESH_S:
             self._labels_read = now
             self.labels = self.db.identity_labels(self.session_id, t)
+        clean = frame.copy()  # the zones are drawn onto frame
         result = process_frame(
             frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor, labels=self.labels
         )
+        self.gallery.update(clean, result.detections, t)
         self.last_t = t
         self.people = len(result.detections)  # the detector finds people only
         self.visible.update([d["track_id"] for d in result.detections if d.get("track_id") is not None], t)
@@ -167,6 +171,7 @@ class SessionRecorder:
         self._visits.done(engine.visits, lambda visit: visit.exit_s is None)
         self._postures.done(monitor.segments, lambda s: s.segment_no in open_postures)
         self._motions.done(monitor.motion, lambda m: id(m) in open_motion)
+        self.gallery.write()
 
     def close(self, status: str, analysis_fps: float = 0.0, error: str | None = None) -> None:
         """End the session: close open visits, save everything, record the final status."""

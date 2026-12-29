@@ -28,6 +28,7 @@ from sentinel import config
 from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.monitoring import attribution
 from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_zone_times
+from sentinel.monitoring.people import delete_people, person_picture
 from sentinel.storage.database import (
     REQUEST_PAUSE,
     REQUEST_RESUME,
@@ -612,6 +613,7 @@ def session_view(session_id: int) -> None:
                             Path(path).unlink(missing_ok=True)
                         if session.kind != SESSION_LIVE:
                             picture.unlink(missing_ok=True)
+                        delete_people(session.id)
                         state.monitor_selected = None
                         notify("success", f"Deleted session #{session.id}.")
                         st.rerun(scope="app")
@@ -645,7 +647,7 @@ def identity_panel(session_id: int) -> None:
     st.caption("Find the person's number on the labelled picture, then choose who it is. You can do this at any time, "
                "also after a video has finished; the results use the corrected identity.")
 
-    person_col, worker_col = st.columns(2)
+    picture_col, person_col, worker_col = st.columns([1, 3, 3])
     track_id = person_col.selectbox(
         "Person",
         list(by_track),
@@ -653,6 +655,10 @@ def identity_panel(session_id: int) -> None:
         f"{moment(session, by_track[tid]['last_s'])} · {identity_text(session, links.get(tid, []))}",
         key=f"identity_person_{session_id}_{version}",
     )
+    try:
+        picture_col.image(person_picture(session_id, track_id).read_bytes(), caption=f"Person {track_id}", width="stretch")
+    except OSError:
+        picture_col.caption("No picture of this person.")
     here = {worker_id for zone in db.session_zones(session_id) for worker_id in zone.worker_ids}
     workers = sorted(db.list_workers(), key=lambda w: (w.id not in here, w.name.lower()))
     names = {w.id: f"{w.name} ({w.code})" + (" · assigned to these zones" if w.id in here else "") for w in workers}
