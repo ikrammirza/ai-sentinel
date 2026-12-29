@@ -28,6 +28,18 @@ def subtract(base: Interval, holes: list[Interval]) -> list[Interval]:
     return result
 
 
+def merge(intervals: list[Interval]) -> list[Interval]:
+    """The union: overlapping or touching intervals joined into one, in time order. Empty
+    intervals (end not after start) are dropped."""
+    result: list[Interval] = []
+    for start, end in sorted(interval for interval in intervals if interval[1] > interval[0]):
+        if result and start <= result[-1][1]:
+            result[-1] = (result[-1][0], max(result[-1][1], end))
+        else:
+            result.append((start, end))
+    return result
+
+
 def total_seconds(intervals: list[Interval]) -> float:
     """Sum of the lengths. Overlapping intervals are counted twice; merge them first if needed."""
     return sum(end - start for start, end in intervals)
