@@ -4,6 +4,8 @@ for analysis, and follow each monitoring session: its labelled picture and what 
 The runner (python service.py) does the analysis, so it continues when the browser is closed. People
 are shown by their tracker number ("Person 7") until the operator says which worker they are (database
 version 5): for the whole track or from a moment on, or "not a worker". Corrections keep the history.
+Identified workers' time in each zone (presence, not work) is worked out from these identities by
+sentinel/monitoring/attribution.py whenever the page refreshes.
 """
 
 from __future__ import annotations
@@ -24,8 +26,9 @@ sys.path.insert(0, str(BASE_DIR))
 
 from sentinel import config
 from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
+from sentinel.monitoring import attribution
+from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_zone_times
 from sentinel.storage.database import (
-    ENTRY_FIRST_SEEN_INSIDE,
     REQUEST_PAUSE,
     REQUEST_RESUME,
     REQUEST_STOP,
@@ -42,7 +45,7 @@ from sentinel.storage.database import (
 from sentinel.storage.migrate import V4, V5
 from sentinel.ui.theme import CUSTOM_CSS
 from sentinel.vision.cameras import OFFLINE, ONLINE
-from sentinel.zones.presence import END_LEFT, END_LOST, END_RUN
+from sentinel.zones.presence import END_LEFT
 
 VIDEO_TYPES = ["mp4", "avi", "mov", "mkv", "m4v"]
 SESSION_LIST_LIMIT = 50
@@ -55,7 +58,25 @@ STATUS_LABELS = {
     "interrupted": "⚠️ Interrupted",
     "failed": "❌ Failed",
 }
-END_LABELS = {END_LEFT: "left", END_LOST: "lost from view", END_RUN: "session ended"}
+ENTRY_LABELS = {
+    attribution.ENTRY_WALKED_IN: "walked in",
+    attribution.ENTRY_SEEN_INSIDE: "already inside when first seen",
+    attribution.ENTRY_IDENTITY_STARTS: "identity changed here",
+}
+EXIT_LABELS = {
+    attribution.EXIT_LEFT: "left",
+    attribution.EXIT_LOST: "lost from view",
+    attribution.EXIT_SESSION_ENDED: "still inside when the session ended",
+    attribution.EXIT_IDENTITY_ENDS: "identity changed here",
+    attribution.EXIT_STILL_INSIDE: "still inside",
+    attribution.EXIT_UNRECORDED: "no exit recorded (the session closed early)",
+}
+ZONE_STATUS_LABELS = {
+    attribution.STATUS_INSIDE: "Inside zone",
+    attribution.STATUS_OUTSIDE: "Outside zone",
+    attribution.STATUS_SESSION_ENDED: "Session ended",
+    attribution.STATUS_UNRECORDED: "Unknown: exit not recorded",
+}
 POSTURES = ((WALKING, "Walking"), (STANDING, "Standing"), (SITTING, "Sitting"), (UNKNOWN, "Posture unknown"))
 
 st.set_page_config(page_title="AI Sentinel: Monitoring", page_icon="🛡️", layout="wide")
@@ -424,27 +445,50 @@ def people_table(session: MonitoringSession, facts: dict, links: dict[int, list[
     return pd.DataFrame(table)
 
 
-def worker_at(session: MonitoringSession, links: list[IdentityLink], t: float) -> str:
-    for link in links:
-        if link.covers(t):
-            return link_text(session, link, with_range=False)
-    return "not identified"
+def piece_worker(piece: VisitPiece) -> str:
+    if piece.identity == attribution.IDENTIFIED:
+        return f"{piece.worker_name} ({piece.worker_code})"
+    return "Not a worker" if piece.identity == attribution.NOT_A_WORKER else "not identified"
 
 
-def visits_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+def visits_table(session: MonitoringSession, pieces: list[VisitPiece]) -> pd.DataFrame:
+    """One row per zone visit, split where the person's identity changes during the visit."""
     return pd.DataFrame(
         [
             {
-                "Person": f"Person {v['track_id']}",
-                **({"Worker": worker_at(session, links.get(v["track_id"], []), v["entry_s"])} if identity else {}),
-                "Zone": v["zone_name"],
-                "Entered": moment(session, v["entry_s"]),
-                "How": "first seen inside" if v["entry_kind"] == ENTRY_FIRST_SEEN_INSIDE else "walked in",
-                "Left": moment(session, v["exit_s"]),
-                "Ended": END_LABELS.get(v["end_reason"], "still inside" if v["exit_s"] is None else v["end_reason"] or ""),
-                "Stay": duration((v["exit_s"] if v["exit_s"] is not None else session.processed_until_s) - v["entry_s"]),
+                "Person": f"Person {p.track_id}",
+                **({"Worker": piece_worker(p),
+                    "Assigned to zone": "" if p.assigned is None else ("yes" if p.assigned else "no")} if identity else {}),
+                "Zone": p.zone_name,
+                "Entered": moment(session, p.start_s),
+                "How": ENTRY_LABELS.get(p.entry_note, p.entry_note),
+                "Left": moment(session, p.exit_s),
+                "Ended": EXIT_LABELS.get(p.exit_note, p.exit_note),
+                "Stay": duration(p.duration_s) + (" so far" if p.inside_now else ""),
             }
-            for v in facts["visits"]
+            for p in pieces
+        ]
+    )
+
+
+def worker_zone_table(session: MonitoringSession, pieces: list[VisitPiece], zones: list) -> pd.DataFrame:
+    """One row per identified worker and zone. Overlapping visits are counted once."""
+    session_open = session.status in (SESSION_RUNNING, SESSION_PAUSED)
+    return pd.DataFrame(
+        [
+            {
+                "Worker": row.worker_name,
+                "Worker ID": row.worker_code,
+                "Camera": session.camera_name,
+                "Zone": row.zone_name,
+                "Assigned to zone": "yes" if row.assigned else "no",
+                "Visits": row.visits,
+                "First entered": moment(session, row.first_entry_s),
+                "Last left": moment(session, row.last_exit_s),
+                "Time in zone": duration(row.time_s) + (" so far" if row.status == attribution.STATUS_INSIDE else ""),
+                "Status": ZONE_STATUS_LABELS.get(row.status, row.status),
+            }
+            for row in worker_zone_times(pieces, zones, session_open)
         ]
     )
 
@@ -530,8 +574,26 @@ def session_view(session_id: int) -> None:
             st.caption("Visible: time the person was actually in view. People are numbered per session; "
                        "the same person can get a new number after being hidden.")
             if facts["visits"]:
-                with st.expander(f"Zone visits ({len(facts['visits'])})"):
-                    st.dataframe(visits_table(session, facts, links), hide_index=True, width="stretch")
+                pieces = attribute_visits(
+                    facts["visits"], [link for track in links.values() for link in track], zones,
+                    session.processed_until_s, session.status in (SESSION_RUNNING, SESSION_PAUSED),
+                )
+                if identity:
+                    st.markdown("**Workers in zones**")
+                    workers_in_zones = worker_zone_table(session, pieces, zones)
+                    if workers_in_zones.empty:
+                        st.caption("No identified worker has been in a zone yet. Say who people are under "
+                                   "Who is who below; unidentified people stay as Person N.")
+                    else:
+                        st.dataframe(workers_in_zones, hide_index=True, width="stretch")
+                        st.caption("Time in zone is presence in the zone's area while identified as that worker. "
+                                   "It does not show whether the person was working. Visits that overlap are "
+                                   "counted once; time before a person was identified stays with Person N. "
+                                   "Assigned: the worker belonged to the zone when this session started.")
+                with st.expander(f"Zone visits ({len(pieces)})"):
+                    st.dataframe(visits_table(session, pieces), hide_index=True, width="stretch")
+                    if identity:
+                        st.caption("A visit is split where the person's identity was changed during it.")
         elif session.status != SESSION_QUEUED:
             st.caption("Nobody seen yet.")
 
