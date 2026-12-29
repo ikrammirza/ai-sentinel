@@ -621,8 +621,10 @@ session_view(chosen)
 
 
 # ---------- who is who ----------
+@st.fragment(run_every=3)
 def identity_panel(session_id: int) -> None:
-    """Say which worker a tracked person is. Not a fragment, so choices are not reset while typing."""
+    """Say which worker a tracked person is. Refreshed like the session view, so people seen since the
+    page was opened are listed. The widgets have fixed keys, so a refresh keeps the choices made."""
     st.subheader("Who is who")
     if not identity:
         st.info("Identifying workers needs the database update to version 5. Stop the app and monitoring, then run: "
@@ -633,7 +635,7 @@ def identity_panel(session_id: int) -> None:
         return
     facts = db.session_facts(session_id)
     if not facts["tracks"]:
-        st.caption("Nobody has been seen in this session yet." + (" The list refreshes when you use the page."
+        st.caption("Nobody has been seen in this session yet." + (" People appear here within a few seconds of being seen."
                                                                   if session.status not in SESSION_FINAL else ""))
         return
     links = current_links(session_id)
