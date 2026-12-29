@@ -178,7 +178,7 @@ with right:
                         if linked
                         else "They are not identified in any monitoring session. "
                     )
-                    "To hide a worker but keep their record and assignments, archive them instead."
+                    + "To hide a worker but keep their record and assignments, archive them instead."
                 )
                 sure = st.checkbox(f"Yes, delete {worker.name}", key=f"workers_confirm_{version}_{worker.id}")
                 if st.button("Delete worker", type="primary", disabled=not sure, key=f"workers_delete_{version}"):
