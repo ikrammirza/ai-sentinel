@@ -27,7 +27,7 @@ sys.path.insert(0, str(BASE_DIR))
 from sentinel import config
 from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.monitoring import attribution
-from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_zone_times
+from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_activity, worker_zone_times
 from sentinel.monitoring.people import delete_people, find_continuations, load_tracks, person_picture
 from sentinel.storage.database import (
     REQUEST_PAUSE,
@@ -474,6 +474,23 @@ def visits_table(session: MonitoringSession, pieces: list[VisitPiece]) -> pd.Dat
     )
 
 
+def worker_activity_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    """One row per identified worker: visible time and posture time, over all their tracker numbers."""
+    return pd.DataFrame(
+        [
+            {
+                "Worker": row.worker_name,
+                "Worker ID": row.worker_code,
+                "Camera": session.camera_name,
+                "Tracked as": ", ".join(f"Person {track_id}" for track_id in row.track_ids),
+                "Visible": duration(row.visible_s),
+                **{label: duration(row.posture_s.get(key, 0.0)) for key, label in POSTURES},
+            }
+            for row in worker_activity(facts["visible"], facts["postures"], [l for t in links.values() for l in t])
+        ]
+    )
+
+
 def worker_zone_table(session: MonitoringSession, pieces: list[VisitPiece], zones: list) -> pd.DataFrame:
     """One row per identified worker and zone. Overlapping visits are counted once."""
     session_open = session.status in (SESSION_RUNNING, SESSION_PAUSED)
@@ -576,6 +593,14 @@ def session_view(session_id: int) -> None:
             st.dataframe(people_table(session, facts, links), hide_index=True, width="stretch")
             st.caption("Visible: time the person was actually in view. People are numbered per session; "
                        "the same person can get a new number after being hidden.")
+            if identity:
+                activity = worker_activity_table(session, facts, links)
+                if not activity.empty:
+                    st.markdown("**Worker activity**")
+                    st.dataframe(activity, hide_index=True, width="stretch")
+                    st.caption("Each identified worker over all the numbers they were tracked under, counted once "
+                               "where those overlap. Posture is how the body looked (walking, standing, sitting); "
+                               "it does not show whether the person was working.")
             if facts["visits"]:
                 pieces = attribute_visits(
                     facts["visits"], [link for track in links.values() for link in track], zones,

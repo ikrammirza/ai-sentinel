@@ -206,6 +206,67 @@ def worker_zone_times(pieces: list[VisitPiece], zones: list["SessionZone"], sess
     return rows
 
 
+@dataclass(frozen=True)
+class WorkerActivity:
+    """One identified worker's visible time and posture time over a session. Periods of several
+    tracker IDs that overlap in time are counted once."""
+
+    worker_id: int
+    worker_name: str
+    worker_code: str
+    track_ids: tuple[int, ...]
+    visible_s: float
+    posture_s: dict[str, float]  # posture -> seconds (standing, walking, sitting, unknown)
+
+
+def worker_activity(visible: list[dict], postures: list[dict], links: list["IdentityLink"]) -> list[WorkerActivity]:
+    """Visible and posture time per identified worker, by worker name.
+
+    visible: rows of Database.session_facts()["visible"]; postures: its "postures" rows. Only the part
+    of a period covered by a confirmed worker link counts for that worker; the rest stays with the
+    tracker ID. Posture is what the body looked like, not whether the person was working."""
+    by_track: dict[int, list] = {}
+    for link in links:
+        if link.status == "confirmed" and link.superseded_at is None and link.worker_id is not None:
+            by_track.setdefault(link.track_id, []).append(link)
+
+    def spans(track_id: int, start: float, end: float):
+        for link in by_track.get(track_id, []):
+            lo, hi = max(start, link.from_s), min(end, float("inf") if link.to_s is None else link.to_s)
+            if hi > lo:
+                yield link, (lo, hi)
+
+    workers: dict[int, dict] = {}
+
+    def worker(link) -> dict:
+        return workers.setdefault(link.worker_id, {"name": link.worker_name or f"Worker {link.worker_id}",
+                                                   "code": link.worker_code or "", "tracks": set(),
+                                                   "visible": [], "postures": {}})
+
+    for period in visible:
+        for link, span in spans(period["track_id"], period["start_s"], period["end_s"]):
+            entry = worker(link)
+            entry["visible"].append(span)
+            entry["tracks"].add(period["track_id"])
+    for period in postures:
+        for link, span in spans(period["track_id"], period["start_s"], period["end_s"]):
+            worker(link)["postures"].setdefault(period["posture"], []).append(span)
+
+    rows = [
+        WorkerActivity(
+            worker_id=worker_id,
+            worker_name=entry["name"],
+            worker_code=entry["code"],
+            track_ids=tuple(sorted(entry["tracks"])),
+            visible_s=total_seconds(merge(entry["visible"])),
+            posture_s={state: total_seconds(merge(items)) for state, items in entry["postures"].items()},
+        )
+        for worker_id, entry in workers.items()
+    ]
+    rows.sort(key=lambda row: (row.worker_name.lower(), row.worker_id))
+    return rows
+
+
 def _same_identity(a, b) -> bool:
     """Two links (or None, unidentified) that stand for the same identity."""
     if a is None or b is None:

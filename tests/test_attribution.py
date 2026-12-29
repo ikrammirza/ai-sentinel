@@ -29,6 +29,7 @@ from sentinel.monitoring.attribution import (  # noqa: E402
     STATUS_UNRECORDED,
     UNIDENTIFIED,
     attribute_visits,
+    worker_activity,
     worker_zone_times,
 )
 from sentinel.storage.database import IdentityLink, SessionZone  # noqa: E402
@@ -189,6 +190,29 @@ def check_edges() -> None:
     assert [(r.worker_name, r.zone_name) for r in times] == [("Asha", "Lathe"), ("Asha", "Packing"), ("Bilal", "Packing")]
 
 
+def check_worker_activity() -> None:
+    visible = [{"track_id": 7, "start_s": 0.0, "end_s": 20.0}, {"track_id": 12, "start_s": 18.0, "end_s": 30.0},
+               {"track_id": 9, "start_s": 0.0, "end_s": 30.0}]
+    postures = [{"track_id": 7, "posture": "sitting", "start_s": 0.0, "end_s": 15.0},
+                {"track_id": 7, "posture": "walking", "start_s": 15.0, "end_s": 20.0},
+                {"track_id": 12, "posture": "walking", "start_s": 18.0, "end_s": 22.0},
+                {"track_id": 12, "posture": "standing", "start_s": 22.0, "end_s": 30.0},
+                {"track_id": 9, "posture": "standing", "start_s": 0.0, "end_s": 30.0}]
+    # Asha is Person 7 and then Person 12 (overlapping 18-20 s); Person 9 is not identified.
+    rows = worker_activity(visible, postures, [link(7, A), link(12, A)])
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row.worker_name, row.worker_code, row.track_ids, row.visible_s) == ("Asha", "W001", (7, 12), 30.0)
+    assert row.posture_s == {"sitting": 15.0, "walking": 7.0, "standing": 8.0}  # walking 15-22 counted once
+
+    # A correction from a moment on moves the time after it; "not a worker" counts for nobody.
+    rows = worker_activity(visible, postures, [link(7, A, 0.0, 10.0), link(7, B, 10.0), link(9, None)])
+    by_worker = {r.worker_id: r for r in rows}
+    assert (by_worker[A].visible_s, by_worker[A].posture_s) == (10.0, {"sitting": 10.0})
+    assert (by_worker[B].visible_s, by_worker[B].posture_s) == (10.0, {"sitting": 5.0, "walking": 5.0})
+    assert worker_activity(visible, postures, []) == []
+
+
 def main() -> int:
     check_merge()
     check_whole_track()
@@ -200,6 +224,7 @@ def main() -> int:
     check_open_session()
     check_ended_sessions()
     check_edges()
+    check_worker_activity()
     print("All worker zone time checks passed.")
     return 0
 
