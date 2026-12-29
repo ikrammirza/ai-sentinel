@@ -677,6 +677,17 @@ def identity_panel(session_id: int) -> None:
         return
     links = current_links(session_id)
     tracks = sorted(facts["tracks"], key=lambda track: -track["last_s"])  # most recently seen first
+    show_short = st.checkbox(
+        f"Show people seen for less than {config.SHORT_TRACK_S:g} s", key=f"identity_short_{session_id}",
+        help="Very short sightings are usually false detections or a person passing at the edge of the picture.",
+    )
+    tracks = [
+        track for track in tracks
+        if show_short or track["last_s"] - track["first_s"] >= config.SHORT_TRACK_S or links.get(track["track_id"])
+    ]
+    if not tracks:
+        st.caption("Only very short sightings so far. Tick the box above to list them.")
+        return
     by_track = {track["track_id"]: track for track in tracks}
     version = state.monitor_identity_version
     st.caption("Find the person's number on the labelled picture, then choose who it is. You can do this at any time, "

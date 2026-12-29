@@ -30,6 +30,13 @@ PERSON_CLASS_ID = 0
 # afterwards as a display/counting filter.
 TRACK_MIN_CONFIDENCE = 0.10
 
+# With the pose model, a box counts as a person only when at least MIN_BODY_POINTS of the 17 body
+# points are found with BODY_POINT_CONF or more. Objects at the picture edge and reflections that the
+# detector takes for people have none (measured: 0 points for such boxes, 6 or more for real people,
+# also when sitting or half hidden). The tracker still sees these boxes; they are only not reported.
+MIN_BODY_POINTS = 3
+BODY_POINT_CONF = 0.5
+
 
 class TrackingError(DetectorError):
     """Raised when tracking inference fails."""
@@ -119,6 +126,8 @@ def track_objects(
         score = float(confidences[i])
         if score < conf:  # user's display threshold
             continue
+        if keypoints is not None and int((keypoints[i, :, 2] >= BODY_POINT_CONF).sum()) < MIN_BODY_POINTS:
+            continue  # no body found in the box: an object, a shadow or a reflection, not a person
         name = TARGET_CLASSES.get(int(class_ids[i]))
         if name is None:
             continue

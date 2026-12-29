@@ -109,6 +109,7 @@ REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person he
 # number within this time, close to where they were last seen, keeps their identity ("carried over").
 HANDOVER_GAP_S = 5.0
 HANDOVER_MAX_DISTANCE = 0.75  # box centres at most this many person heights apart
+SHORT_TRACK_S = 1.0  # Who is who lists people seen for a shorter time only when asked
 
 # ---------- Live cameras ----------
 LIVE_DIR = BASE_DIR / "outputs" / "live"  # newest picture of each camera
