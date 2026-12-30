@@ -47,6 +47,14 @@ Version 5 (Phase 4 Step 4) records who each tracked person is:
   delete a link: they mark it superseded (superseded_at, superseded_by), so the history is kept.
   A deleted worker's links are removed with them, which makes that time unattributed again.
 Rollback refuses once any link exists; restore the backup instead.
+
+Version 6 (Phase B) adds work regions and behaviour cues:
+- work_regions: parts of a zone where the hands or eyes are during work (machine panel, bench,
+  keyboard...), each with a name unique in its zone, a kind and a polygon; removed with their zone.
+- session_work_regions: the regions as they were when a session started, like session_zones.
+- behaviour_segments: the behaviour periods the runner records (phone call, talking, hands at work...),
+  with the share of the window that showed the cue and a small JSON detail.
+Rollback refuses once any work region or behaviour period exists; restore the backup instead.
 """
 
 from __future__ import annotations
@@ -57,8 +65,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-V1, V2, V3, V4, V5 = 0, 2, 3, 4, 5  # the original database has no version number (user_version 0)
-LATEST = V5
+V1, V2, V3, V4, V5, V6 = 0, 2, 3, 4, 5, 6  # the original database has no version number (user_version 0)
+LATEST = V6
 
 LEGACY_TABLES = ("assignments", "shifts", "station_hours", "station_totals")  # children first
 WORK_PROFILES = {"machine": "machine_tending", "tools": "hands_on", "computer": "hands_on"}
@@ -644,6 +652,90 @@ def rollback_v5(conn: sqlite3.Connection) -> list[str]:
     return ["Removed the identity links table."]
 
 
+_V6_TABLES = ("behaviour_segments", "session_work_regions", "work_regions")  # children first
+_V6_OBJECTS = f"""
+CREATE TABLE work_regions (
+    id INTEGER PRIMARY KEY,
+    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    polygon TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT ({_NOW}),
+    updated_at TEXT NOT NULL DEFAULT ({_NOW}),
+    UNIQUE (zone_id, name)
+);
+CREATE INDEX work_regions_by_zone ON work_regions (zone_id, position);
+CREATE TABLE session_work_regions (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    session_zone_id INTEGER NOT NULL REFERENCES session_zones(id) ON DELETE CASCADE,
+    region_id INTEGER REFERENCES work_regions(id) ON DELETE SET NULL,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    polygon TEXT NOT NULL
+);
+CREATE INDEX session_work_regions_by_session ON session_work_regions (session_id);
+CREATE TABLE behaviour_segments (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seg_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    behaviour TEXT NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    evidence REAL NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '{{}}',
+    PRIMARY KEY (session_id, seg_no)
+);
+CREATE INDEX behaviour_segments_by_track ON behaviour_segments (session_id, track_id);
+"""
+
+
+def migrate_to_v6(conn: sqlite3.Connection) -> list[str]:
+    """Run inside one transaction. Returns notes for the operator."""
+    if version(conn) != V5:
+        raise MigrationError(f"Expected a v5 database (user_version {V5}), found user_version {version(conn)}")
+    clashes = [t for t in _V6_TABLES if t in _tables(conn)]
+    if clashes:
+        raise MigrationError(f"Tables already exist: {', '.join(clashes)}")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _split(_V6_OBJECTS):
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {V6}")
+        _check_integrity(conn, "the migrated database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Added work regions (machine panels, benches, keyboards inside zones) and behaviour periods."]
+
+
+def rollback_v6(conn: sqlite3.Connection) -> list[str]:
+    """Undo migrate_to_v6 inside one transaction. Refuses once any work region or behaviour period exists."""
+    if version(conn) != V6:
+        raise MigrationError(f"Expected a v6 database (user_version {V6}), found user_version {version(conn)}")
+    regions = conn.execute("SELECT COUNT(*) FROM work_regions").fetchone()[0]
+    periods = conn.execute("SELECT COUNT(*) FROM behaviour_segments").fetchone()[0]
+    if regions or periods:
+        raise MigrationError(
+            f"{regions} work region(s) and {periods} behaviour period(s) exist and cannot be kept in v5. "
+            "Restore the backup made before the v6 migration instead."
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in _V6_TABLES:
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"PRAGMA user_version = {V5}")
+        _check_integrity(conn, "the rolled-back database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Removed the work region and behaviour tables."]
+
+
 def _move_to_legacy(conn: sqlite3.Connection, table: str) -> str:
     """Copy a table to legacy_<table> (no foreign keys), record its definition, drop it."""
     original = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
@@ -688,6 +780,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
         notes += migrate_to_v4(conn)
     if version(conn) == V4 and target >= V5:
         notes += migrate_to_v5(conn)
+    if version(conn) == V5 and target >= V6:
+        notes += migrate_to_v6(conn)
     if version(conn) != target:
         raise MigrationError(f"Database is at version {version(conn)}; this program migrates up to {target}")
     return notes
@@ -696,6 +790,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
 def rollback_latest(conn: sqlite3.Connection) -> list[str]:
     """Undo the newest migration only."""
     current = version(conn)
+    if current == V6:
+        return rollback_v6(conn)
     if current == V5:
         return rollback_v5(conn)
     if current == V4:

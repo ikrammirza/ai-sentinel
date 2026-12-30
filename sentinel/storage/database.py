@@ -6,7 +6,8 @@ can be shared between Streamlit sessions.
 Schema versions: a brand-new database file is created directly at the latest version. An existing
 database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
 backs it up first. The worker methods need version 2, the zone methods version 3, the
-monitoring session methods version 4 and the identity methods version 5.
+monitoring session methods version 4, the identity methods version 5, and the work region and
+behaviour methods version 6.
 """
 
 from __future__ import annotations
@@ -159,6 +160,44 @@ class SegmentRecord:
     state: str
     start_s: float
     end_s: float
+
+
+@dataclass(frozen=True)
+class WorkRegionRecord:
+    """A work region of a zone (version 6): a machine panel, bench or keyboard in the picture."""
+
+    id: int
+    zone_id: int
+    position: int
+    name: str
+    kind: str  # a key of config.WORK_REGION_KINDS
+    points: list[tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class SessionWorkRegion:
+    """A work region as it was when its session started."""
+
+    id: int
+    session_zone_id: int
+    region_id: int | None  # the live region; None after it was deleted
+    position: int
+    name: str
+    kind: str
+    points: list[tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class BehaviourRecord:
+    """A behaviour period of one track (see behaviour/monitor.py)."""
+
+    seg_no: int
+    track_id: int
+    behaviour: str
+    start_s: float
+    end_s: float
+    evidence: float
+    detail: dict
 
 
 @dataclass(frozen=True)
@@ -509,6 +548,71 @@ class Database:
             names.setdefault(row["worker_id"], []).append(f"{row['camera']}: {row['zone']}")
         return names
 
+    # ---------- work regions (version 6) ----------
+    def list_work_regions(self, zone_id: int) -> list[WorkRegionRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM work_regions WHERE zone_id = ? ORDER BY position, id", (zone_id,)
+            ).fetchall()
+        return [_work_region(row) for row in rows]
+
+    def camera_work_regions(self, camera_id: int) -> list[WorkRegionRecord]:
+        """Every work region of the camera's zones, in zone order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.* FROM work_regions r JOIN zones z ON z.id = r.zone_id WHERE z.camera_id = ? "
+                "ORDER BY z.position, z.id, r.position, r.id",
+                (camera_id,),
+            ).fetchall()
+        return [_work_region(row) for row in rows]
+
+    def save_work_region(self, zone_id: int, region_id: int | None, name: str, kind: str, points: list) -> int:
+        """Add (region_id None) or update a work region of a zone. Names are unique within the zone."""
+        name = " ".join((name or "").split())
+        if not name:
+            raise ZoneError("Enter a name for the work region.")
+        if len(name) > config.WORK_REGION_NAME_MAX:
+            raise ZoneError(f"The work region name is too long: at most {config.WORK_REGION_NAME_MAX} characters.")
+        if not name.isascii():
+            raise ZoneError("Use plain English letters and digits in work region names: other scripts cannot be drawn on the video.")
+        if kind not in config.WORK_REGION_KINDS:
+            raise ZoneError("Choose what kind of work region this is.")
+        try:
+            polygon = validate_polygon(points)
+        except ZoneConfigError as exc:
+            raise ZoneError(str(exc).replace("zone polygon", "work region")) from exc
+        polygon_json = json.dumps([[round(x, 4), round(y, 4)] for x, y in polygon])
+        with self._connect() as conn:
+            _require_zone(conn, zone_id)
+            if region_id is not None:
+                row = conn.execute("SELECT zone_id FROM work_regions WHERE id = ?", (region_id,)).fetchone()
+                if row is None or row["zone_id"] != zone_id:
+                    raise ZoneError("This work region no longer exists. It may have been deleted in another window; reload the page.")
+            clash = conn.execute(
+                "SELECT 1 FROM work_regions WHERE zone_id = ? AND lower(name) = lower(?) AND id IS NOT ?",
+                (zone_id, name, region_id),
+            ).fetchone()
+            if clash:
+                raise ZoneError(f"This zone already has a work region named {name}. Each work region needs its own name.")
+            if region_id is None:
+                position = conn.execute(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM work_regions WHERE zone_id = ?", (zone_id,)
+                ).fetchone()[0]
+                return conn.execute(
+                    "INSERT INTO work_regions (zone_id, position, name, kind, polygon) VALUES (?, ?, ?, ?, ?)",
+                    (zone_id, position, name, kind, polygon_json),
+                ).lastrowid
+            conn.execute(
+                "UPDATE work_regions SET name = ?, kind = ?, polygon = ?, updated_at = ? WHERE id = ?",
+                (name, kind, polygon_json, _utc_now(), region_id),
+            )
+            return region_id
+
+    def delete_work_region(self, region_id: int) -> None:
+        with self._connect() as conn:
+            if conn.execute("DELETE FROM work_regions WHERE id = ?", (region_id,)).rowcount == 0:
+                raise ZoneError("This work region no longer exists. It may have been deleted in another window; reload the page.")
+
     # ---------- workers ----------
     def load_workers(self) -> list[dict]:
         with self._connect() as conn:
@@ -692,6 +796,22 @@ class Database:
                                          row["color"], row["work_profile"], workers))
             return zones
 
+    def session_work_regions(self, session_id: int) -> list[SessionWorkRegion]:
+        """The work regions copied into the session ([] before version 6)."""
+        with self._connect() as conn:
+            if migrate.version(conn) < migrate.V6:
+                return []
+            rows = conn.execute(
+                "SELECT r.* FROM session_work_regions r JOIN session_zones z ON z.id = r.session_zone_id "
+                "WHERE r.session_id = ? ORDER BY z.position, r.position",
+                (session_id,),
+            ).fetchall()
+        return [
+            SessionWorkRegion(row["id"], row["session_zone_id"], row["region_id"], row["position"], row["name"],
+                              row["kind"], [(float(x), float(y)) for x, y in json.loads(row["polygon"])])
+            for row in rows
+        ]
+
     def list_sessions(self, camera_id: int | None = None, limit: int | None = None) -> list[MonitoringSession]:
         """Newest first."""
         query = _SESSION_SELECT + (" WHERE s.camera_id = ?" if camera_id is not None else "") + " ORDER BY s.id DESC"
@@ -781,9 +901,11 @@ class Database:
         visits: list[ZoneVisitRecord],
         postures: list[SegmentRecord],
         motions: list[SegmentRecord],
+        behaviours: list[BehaviourRecord] | None = None,
     ) -> None:
         """Store what changed since the last save. Records saved again replace the earlier copy, so
-        open periods can be saved repeatedly as they grow. A visit's zone_id is the session zone id."""
+        open periods can be saved repeatedly as they grow. A visit's zone_id is the session zone id.
+        behaviours need version 6."""
         with self._connect() as conn:
             conn.execute(
                 "UPDATE sessions SET processed_until_s = ?, people = ?, analysis_fps = ?, updated_at = ? WHERE id = ?",
@@ -815,15 +937,34 @@ class Database:
                     for v in visits
                 ],
             )
+            if behaviours:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO behaviour_segments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (session_id, b.seg_no, b.track_id, b.behaviour, b.start_s, b.end_s, b.evidence,
+                         json.dumps(b.detail, sort_keys=True))
+                        for b in behaviours
+                    ],
+                )
 
     def session_facts(self, session_id: int) -> dict[str, list[dict]]:
         """Everything recorded for a session, for the Monitoring page: tracks, visible, visits
-        (with the zone name), postures and motions, each as a list of plain rows in time order."""
+        (with the zone name), postures, motions and behaviours (version 6; [] before), each as a list
+        of plain rows in time order."""
         with self._connect() as conn:
             def rows(query: str) -> list[dict]:
                 return [dict(r) for r in conn.execute(query, (session_id,))]
 
+            behaviours = []
+            if migrate.version(conn) >= migrate.V6:
+                behaviours = rows(
+                    "SELECT seg_no, track_id, behaviour, start_s, end_s, evidence, detail FROM behaviour_segments "
+                    "WHERE session_id = ? ORDER BY start_s"
+                )
+                for row in behaviours:
+                    row["detail"] = json.loads(row["detail"] or "{}")
             return {
+                "behaviours": behaviours,
                 "tracks": rows("SELECT track_id, first_s, last_s FROM tracks WHERE session_id = ? ORDER BY track_id"),
                 "visible": rows(
                     "SELECT seg_no, track_id, start_s, end_s FROM track_segments WHERE session_id = ? ORDER BY start_s"
@@ -1054,7 +1195,8 @@ def _require_camera(conn: sqlite3.Connection, camera_id: int) -> None:
 
 
 def _copy_zones(conn: sqlite3.Connection, session_id: int, camera_id: int) -> None:
-    """Copy the camera's active zones and their assigned workers into the session."""
+    """Copy the camera's active zones, their assigned workers and (version 6) their work regions
+    into the session."""
     zones = conn.execute(
         "SELECT id, name, polygon, color, work_profile FROM zones WHERE camera_id = ? AND active = 1 "
         "ORDER BY position, id",
@@ -1071,6 +1213,12 @@ def _copy_zones(conn: sqlite3.Connection, session_id: int, camera_id: int) -> No
             "SELECT ?, worker_id FROM zone_workers WHERE zone_id = ?",
             (session_zone_id, zone["id"]),
         )
+        if migrate.version(conn) >= migrate.V6:
+            conn.execute(
+                "INSERT INTO session_work_regions (session_id, session_zone_id, region_id, position, name, kind, polygon) "
+                "SELECT ?, ?, id, position, name, kind, polygon FROM work_regions WHERE zone_id = ? ORDER BY position, id",
+                (session_id, session_zone_id, zone["id"]),
+            )
 
 
 # ---------- zone helpers ----------
@@ -1081,6 +1229,11 @@ def _zone(conn: sqlite3.Connection, row: sqlite3.Row) -> Zone:
     profile = row["work_profile"] if row["work_profile"] in config.WORK_PROFILES else config.DEFAULT_WORK_PROFILE
     points = [(float(x), float(y)) for x, y in json.loads(row["polygon"])]
     return Zone(row["id"], row["camera_id"], row["position"], row["name"], points, row["color"], profile, workers)
+
+
+def _work_region(row: sqlite3.Row) -> WorkRegionRecord:
+    points = [(float(x), float(y)) for x, y in json.loads(row["polygon"])]
+    return WorkRegionRecord(row["id"], row["zone_id"], row["position"], row["name"], row["kind"], points)
 
 
 def _require_zone(conn: sqlite3.Connection, zone_id: int) -> None:

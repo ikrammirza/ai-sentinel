@@ -1,5 +1,8 @@
 """AI Sentinel: zones. Draw each camera's zones on a background picture, set their work profile
-and assign workers. Zones are saved one at a time and keep their id, so assignments survive edits."""
+and assign workers. Zones are saved one at a time and keep their id, so assignments survive edits.
+A camera can have any number of zones; each has its own name, colour, profile, workers and (database
+version 6) work regions: the machine panel, bench or keyboard where the hands or eyes are during work.
+An uploaded video is analysed with the zones of the camera chosen for it."""
 
 from __future__ import annotations
 
@@ -25,9 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sentinel import config
 from sentinel.storage.database import Database, WorkerError, Zone, ZoneError
-from sentinel.storage.migrate import V3
+from sentinel.storage.migrate import V3, V6
 from sentinel.ui.theme import CUSTOM_CSS
-from sentinel.ui.zone_editor import click_id, click_point, draw_zone_editor
+from sentinel.ui.zone_editor import click_id, click_point, draw_region_editor, draw_zone_editor
 from sentinel.vision.cameras import Camera, CameraError, grab_picture
 from sentinel.zones.geometry import ZoneConfigError, parse_polygon_text, polygon_to_text
 
@@ -55,6 +58,7 @@ state = st.session_state
 state.setdefault("zones_version", 0)  # changing widget keys reloads the editor after a change
 state.setdefault("zones_selected", None)
 state.setdefault("zones_last_click", None)
+state.setdefault("zones_region_selected", None)
 if state.get("zones_notice"):
     level, text = state.zones_notice
     getattr(st, level)(text)
@@ -206,6 +210,16 @@ def set_points(points: list) -> None:
     state.zones_points_rev += 1
 
 
+def set_region_points(points: list) -> None:
+    state.zones_region_points = points
+    state.zones_region_rev += 1
+
+
+has_regions = db.schema_version() >= V6
+camera_regions = db.camera_work_regions(camera.camera_id) if has_regions else []
+zone_color = {z.id: z.color for z in zones}
+
+
 left, right = st.columns([2, 1], gap="large")  # the settings (right) are built first
 
 with right:
@@ -300,9 +314,12 @@ with right:
     if editing:
         with st.expander("Delete this zone"):
             count = len(editing.worker_ids)
+            region_count = sum(1 for r in camera_regions if r.zone_id == editing.id)
+            extras = [f"its {count} worker assignment(s)"] if count else []
+            extras += [f"its {region_count} work region(s)"] if region_count else []
             st.warning(
                 f"Deleting removes the zone **{editing.name}**"
-                + (f" and its {count} worker assignment(s)" if count else "")
+                + (f" and {' and '.join(extras)}" if extras else "")
                 + ". It cannot be undone. Past visits and events keep the zone name they recorded."
             )
             sure = st.checkbox(f"Yes, delete {editing.name}", key=f"zones_confirm_{key}")
@@ -314,6 +331,101 @@ with right:
                 else:
                     changed("success", f"Deleted zone {editing.name}.", None)
 
+    # ---------- work regions of this zone ----------
+    st.divider()
+    st.subheader("Work regions")
+    drawing_region = False
+    region_points: list = []
+    region_name = ""
+    selected_region = NEW
+    if not has_regions:
+        st.info("Work regions need the database update to version 6. Stop the app and monitoring, then run: "
+                f'python -m sentinel.storage.migrate "{config.DB_PATH}" --confirm-real')
+    elif editing is None:
+        st.caption("Save the zone first. Then mark where its work happens: the machine panel, the bench, the keyboard.")
+    else:
+        st.caption(
+            "Draw where the hands or the eyes are when someone works in this zone. Unlike the zone (the floor, "
+            "judged by the feet), a work region is drawn on the panel, bench top or keyboard itself, so it may "
+            "lie outside the zone. Behaviour analysis uses them for 'hands at work area' and 'facing work area'."
+        )
+        regions_here = [r for r in camera_regions if r.zone_id == editing.id]
+        by_region = {r.id: r for r in regions_here}
+        region_choices = [*by_region, NEW]
+        selected_region = st.selectbox(
+            "Work region to edit",
+            region_choices,
+            index=region_choices.index(state.zones_region_selected) if state.zones_region_selected in region_choices else 0,
+            format_func=lambda i: "➕ New work region" if i == NEW
+            else f"{by_region[i].name} ({config.WORK_REGION_KINDS.get(by_region[i].kind, by_region[i].kind)})",
+            key=f"zones_region_pick_{key}",
+        )
+        state.zones_region_selected = selected_region
+        region_draft_key = (editing.id, selected_region, version)
+        if state.get("zones_region_draft_key") != region_draft_key:
+            state.zones_region_draft_key = region_draft_key
+            state.zones_region_points = list(by_region[selected_region].points) if selected_region in by_region else []
+            state.zones_region_rev = 0
+        region = by_region.get(selected_region)
+        rkey = f"{key}_{selected_region}"
+        taken = {r.name.lower() for r in regions_here}
+        default_name = next(f"Region {n}" for n in range(len(regions_here) + 1, len(regions_here) + 100)
+                            if f"region {n}" not in taken)
+        region_name = st.text_input("Region name", value=region.name if region else default_name,
+                                    max_chars=config.WORK_REGION_NAME_MAX, key=f"zones_region_name_{rkey}",
+                                    help="Unique within this zone, for example 'Control panel' or 'Packing table'.")
+        kinds = list(config.WORK_REGION_KINDS)
+        region_kind = st.selectbox(
+            "Kind", kinds, index=kinds.index(region.kind if region and region.kind in kinds else config.DEFAULT_WORK_REGION_KIND),
+            format_func=config.WORK_REGION_KINDS.get, key=f"zones_region_kind_{rkey}",
+        )
+        drawing_region = st.toggle(
+            "Clicks on the picture draw this work region", value=region is None, key=f"zones_region_draw_{rkey}",
+            help="Off: clicks add corners to the zone itself.",
+        )
+        region_points = state.zones_region_points
+        r_undo, r_clear = st.columns(2)
+        if r_undo.button("↩ Undo region corner", disabled=not region_points, width="stretch", key=f"zones_region_undo_{rkey}"):
+            set_region_points(region_points[:-1])
+            st.rerun()
+        if r_clear.button("✖ Clear region corners", disabled=not region_points, width="stretch", key=f"zones_region_clear_{rkey}"):
+            set_region_points([])
+            st.rerun()
+        with st.expander("Region corners as numbers (advanced)"):
+            typed_region = st.text_area(
+                "One corner per line as x, y (0 to 1; y = 0 is the top)",
+                value=polygon_to_text(region_points), key=f"zones_region_text_{rkey}_{state.zones_region_rev}", height=120,
+            )
+            if st.button("Use these region corners", key=f"zones_region_text_use_{rkey}"):
+                try:
+                    set_region_points(list(parse_polygon_text(typed_region)))
+                except ZoneConfigError as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
+        if st.button("Save work region", type="primary", width="stretch", key=f"zones_region_save_{rkey}"):
+            try:
+                saved_region = db.save_work_region(editing.id, region.id if region else None, region_name,
+                                                   region_kind, region_points)
+            except ZoneError as exc:
+                st.error(str(exc))
+            except sqlite3.Error as exc:
+                st.error(f"Could not save the work region: {exc}. Try again in a moment.")
+            else:
+                state.zones_region_selected = saved_region
+                changed("success", f"Saved work region {' '.join(region_name.split())} in {editing.name}.", editing.id)
+        if region:
+            with st.expander("Delete this work region"):
+                sure_region = st.checkbox(f"Yes, delete {region.name}", key=f"zones_region_confirm_{rkey}")
+                if st.button("Delete work region", disabled=not sure_region, key=f"zones_region_delete_{rkey}"):
+                    try:
+                        db.delete_work_region(region.id)
+                    except (ZoneError, sqlite3.Error) as exc:
+                        st.error(str(exc))
+                    else:
+                        state.zones_region_selected = None
+                        changed("success", f"Deleted work region {region.name}.", editing.id)
+
 with left:
     height, width = background.shape[:2]
     canvas_w = min(CANVAS_WIDTH, width)
@@ -323,17 +435,34 @@ with left:
         {"id": z.id, "name": z.name, "color": z.color, "points": z.points} for z in zones if z.id != selected
     ]
     shown.append({"id": DRAFT, "name": name, "color": color, "points": points})
-    draw_zone_editor(canvas, shown, DRAFT)
+    draw_zone_editor(canvas, shown, None if drawing_region else DRAFT)
+    region_shown = [  # the saved regions of every zone; the one being edited is shown as its draft
+        {"id": r.id, "name": r.name, "color": zone_color.get(r.zone_id, "#FFFFFF"), "points": r.points}
+        for r in camera_regions if r.id != selected_region
+    ]
+    if editing is not None and has_regions:
+        region_shown.append({"id": DRAFT, "name": region_name, "color": color, "points": region_points})
+    draw_region_editor(canvas, region_shown, DRAFT, show_corners=drawing_region)
     picture = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
     if HAS_CLICK_CANVAS:
         click = streamlit_image_coordinates(picture, width=canvas_w, key=f"zones_canvas_{camera.camera_id}")
-        st.caption(
-            f"Editing **{name.strip() or 'Unnamed zone'}**: {len(points)} corner(s). Click the picture to add "
-            f"corner {len(points) + 1}, in order around the shape (at least 3). Then press **Save zone**."
-        )
+        if drawing_region:
+            st.caption(
+                f"Drawing work region **{region_name.strip() or 'Unnamed region'}** of {name.strip()}: "
+                f"{len(region_points)} corner(s). Click to add corner {len(region_points) + 1} (at least 3), "
+                "then press **Save work region**."
+            )
+        else:
+            st.caption(
+                f"Editing **{name.strip() or 'Unnamed zone'}**: {len(points)} corner(s). Click the picture to add "
+                f"corner {len(points) + 1}, in order around the shape (at least 3). Then press **Save zone**."
+            )
         if click is not None and click_id(click) != state.zones_last_click:
             state.zones_last_click = click_id(click)
-            set_points([*points, click_point(click, canvas_w, canvas_h)])
+            if drawing_region:
+                set_region_points([*region_points, click_point(click, canvas_w, canvas_h)])
+            else:
+                set_points([*points, click_point(click, canvas_w, canvas_h)])
             st.rerun()
     else:
         st.image(picture)
@@ -342,6 +471,7 @@ with left:
             "under 'Corners as numbers'."
         )
     st.caption(
-        "A person is inside a zone when the bottom centre of their box is inside it. "
-        "Unsaved corners are lost when you choose another zone or camera."
+        "A person is inside a zone when the bottom centre of their box is inside it. Zones may overlap; each "
+        "counts its own visits. Work regions are the dashed outlines. Unsaved corners are lost when you choose "
+        "another zone, work region or camera."
     )

@@ -275,6 +275,56 @@ The session view's **Worker activity** table shows, per identified worker over a
 
 ---
 
+## Several zones and work regions
+
+A camera can have **any number of zones**, drawn on the **Zones** page. Choose *➕ New zone* to add one; each zone has its own name, colour, work profile (*Hands-on*, *Machine tending* or *Computer work*), assigned workers and work regions, and is saved, edited and deleted on its own. Zones may overlap: each counts its own visits. An uploaded video is analysed with **all** the zones of the camera chosen for it on **Monitoring**; to give a video its own zones, add a camera without an address (*uploads only*) for it.
+
+**Work regions** (database version 6) mark where the hands or the eyes are when someone works in a zone: the machine control panel, the machine door or loading area, the bench, the keyboard, a screen, a material or packing area. A zone is the floor (judged by the feet); a work region is drawn on the panel, bench top or keyboard in the picture, so it may lie outside the zone. To add one: select a saved zone, then under **Work regions** choose *➕ New work region*, name it, pick its kind, keep *Clicks on the picture draw this work region* on, and click its corners. Saving a zone or a region starts a new live session within a few seconds, like other zone changes.
+
+Department to work profile: CNC milling and injection moulding → *Machine tending*; tool room, manual work, cutting and packing → *Hands-on*; design and programming → *Computer work*.
+
+---
+
+## Behaviour cues (rule-based)
+
+From database version 6, every monitoring session also records what each tracked person **appears to be doing** over a few seconds, not just their posture (`sentinel/behaviour/`):
+
+| Behaviour | Judged from |
+|---|---|
+| On a call (hand at ear) | One wrist held at the ear, above the shoulders, for at least half of the last 4 s (6 s live). A phone seen there raises the evidence. |
+| Using a phone | A phone found in the person's hands at least twice, or once with the head bowed and a free hand in front of the body. |
+| Talking with someone | Close to another person of similar size, both faces pointing at each other (or face to face along the camera's view, the one with their back to the camera in front), heads up, both not walking and neither with hands in a work region, for most of the window. No sound is used. |
+| Moving | Walking (from the posture analysis), unless the hands stay in a work region for longer. |
+| Hands at work area | A wrist inside a work region for at least a third of the window (and at least as long as any walking). |
+| Facing work area | The face pointing at a work region for half the window, hands free. |
+| Idle (no work cues) | Hands visible, work regions drawn, none of the above. |
+| Unclear | Body or hands not visible enough, or no work regions drawn. |
+
+How it works: the pose model's 17 body points give, for each picture, the head direction (from the nose, eyes and ears), a hand at the ear, a bowed head with a hand in front of the body, and wrists inside work regions. The **phone detector** (the COCO model's *cell phone* class, `yolov8n.pt`) runs only on a crop around a person whose pose suggests a phone, at most once per second per person, so it adds little computing time. One picture is never enough: a behaviour is decided over a window of a few seconds and must last 1.5 s before it replaces the previous one. Thresholds are in `config.py` under *Behaviour cues*.
+
+On **Monitoring**, the session view shows **Behaviour cues** per person (and per identified worker), a summary as *Work cues*, *No work cues*, *In transit* and *Cannot tell*, and every **behaviour period** with its details (work region, conversation partner, phone checks). The labelled picture shows the behaviour after the posture, for example `Person 3 STANDING | PHONE CALL`, and outlines the work regions with dashed lines.
+
+Behaviour shorter than about 2-3 s (a quick step back, a glance at a phone) is smoothed away by the window; a radio or phone held at the **mouth** is not recognised as a call (only a hand at the ear is), and a tablet is not recognised as a phone.
+
+**These rules have not been validated on manufacturing-floor footage.** They describe what the body looked like, not output or productivity, and they can be wrong: a hand at the ear may be a scratch, two people at one bench may be working together, a phone held edge-on is often missed. Use them as pointers to check, and measure them on your own labelled footage (next section) before relying on them.
+
+---
+
+## Ground truth and evaluation
+
+The **Ground truth** page (`pages/5_Ground_Truth.py`, code in `sentinel/groundtruth/`) is where behaviour cues are checked against what people were really doing.
+
+- A **dataset** is a folder under `datasets/` with a `dataset.json` (format described in `sentinel/groundtruth/dataset.py`). Video files are never put in git; uploaded ones go to the dataset's `videos/` folder.
+- Every video must say **where it comes from**: *sample* (stock or demo clips), *public dataset* (research data; check its licence), or *manufacturing* (real footage from the plant). There is no default.
+- For each video you can record the source, licence or permission, department, camera view and notes, draw its work regions, and add **labelled periods**: who (a name per person), what they were doing (*working, attending, moving, phone call, phone use, chatting, idle*; *other* and *not visible* are not scored), from and to, with a click on the person at the start time.
+- **Evaluation** (button on the page, or `python -m sentinel.groundtruth.evaluate datasets/<name> [--frame-step 2]`) runs each video through the same pipeline as a monitoring session and compares the result with the labels every 0.5 s. It reports, **separately for each source kind**: accuracy when the system judged, coverage (how often it judged instead of saying *unclear*), the person not found by the tracker, recall and precision per label. Reports are written to `datasets/<name>/reports/` (not in git). A report without manufacturing footage says so at the top: *its results are not a validation on manufacturing activities*.
+
+`datasets/samples/` holds a small development set: three short stock clips already in the project folder (a CNC operator, a control room, a staged corridor break-in), labelled by the AI assistant from inspected frames. It contains **no manufacturing footage**; it exists to exercise the pipeline. The rules were debugged on these same clips (a too-generous conversation rule and a misplaced work region were fixed after looking at them), so their results there are optimistic even as sample results. For real numbers, record footage at your stations (with the workers informed), add it as *manufacturing*, label at least a few minutes per department and behaviour, and run the evaluation.
+
+Public datasets with related actions, as candidates (none were downloaded or checked here; confirm the exact class lists and licences first, several allow research use only): NTU RGB+D 120 (phone call, playing with a phone, typing on a keyboard), Kinetics (texting, talking on a phone), Charades (talking on a phone) and HMDB51 (talking). None of them show factory work, so they can help test the phone and conversation rules but not the work rules.
+
+---
+
 ## Zone coordinates
 
 Zone corners are stored as **normalized** coordinates, so they work for any video resolution:
@@ -356,6 +406,14 @@ python tests/test_people.py
 
 This checks identity carry-over: which later tracker number continues an earlier one, and that a carried identity never overrides the operator, never carries "not a worker" and never makes one worker two people at once.
 
+```powershell
+python tests/test_behaviour.py
+python tests/test_multizone.py
+python tests/test_groundtruth.py
+```
+
+These check the behaviour cue rules on synthetic body points (they pin the rules, not their accuracy on real footage); several independent zones with their own settings and work regions through storage, session copies and the zone engine, plus the version 6 migration; and the ground-truth dataset format, person matching and scoring.
+
 ### Suggested manual checks
 
 1. Use a fixed-camera clip where a person walks into an area, stays, leaves and returns.
@@ -405,6 +463,7 @@ This checks identity carry-over: which later tracker number continues an earlier
 - **Activity:** posture comes from geometric rules, not a trained classifier. It is less reliable when legs are hidden, when the camera looks steeply down, or when it moves. Walking straight towards or away from the camera can be read as standing. The settings are in `config.py`.
 - **Crews:** the camera cannot tell workers apart. Station figures belong to the assigned crew, and to a named person only where one worker is expected. Anyone standing in the zone is counted. "Active" describes presence and movement, not productivity.
 - **Worker zone time:** identities are given per session. Every new live session (after a reconnection, at midnight or after a zone change) needs the workers identified again. Within a session, an identity is carried over only when the person is found again within a few seconds close to where they were lost; a person who comes back later or elsewhere gets a new number that stays unidentified until assigned. A carried-over identity can be wrong when another person steps into the same place at that moment: check *(carried over)* entries.
+- **Behaviour cues:** rule-based and judged in the 2-D picture, so "facing" is only a rough estimate of where someone looks, poor from straight above. They need the wrists visible and work regions drawn; a moving camera makes the regions wrong. The phone detector was trained on everyday photos (COCO) and misses small or edge-on phones; it has no tablet class. Not validated on manufacturing-floor footage.
 - **Scope:** AI Sentinel does **not** perform fall detection, unattended-object detection or face recognition. Loitering means continuous presence inside the zone, nothing more.
 
 ---

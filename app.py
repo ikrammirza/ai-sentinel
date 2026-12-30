@@ -5,6 +5,7 @@ Start the app with:  streamlit run app.py
 - Cameras (pages/2_Cameras.py): add, test, edit and remove camera connections.
 - Zones (pages/3_Zones.py): draw each camera's zones and assign workers to them.
 - Monitoring (pages/4_Monitoring.py): start live cameras, analyse uploaded videos, follow sessions.
+- Ground truth (pages/5_Ground_Truth.py): label videos and score the behaviour cues against the labels.
 All analysis runs in the background runner (python service.py), never in the browser.
 """
 
@@ -26,7 +27,7 @@ from sentinel.ui.theme import CUSTOM_CSS
 st.set_page_config(page_title="AI Sentinel", page_icon="🛡️", layout="wide")
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 st.title("🛡️ AI Sentinel")
-st.caption("Factory worker monitoring: zones, presence and posture from your cameras and recorded videos.")
+st.caption("Factory worker monitoring: zones, presence, posture and behaviour cues from your cameras and recorded videos.")
 
 try:
     db = Database(config.DB_PATH)
@@ -69,13 +70,15 @@ steps = [
     ("pages/3_Zones.py", "Zones", "🔷", "Draw the work zones on each camera's picture and assign workers.", bool(zones)),
     ("pages/4_Monitoring.py", "Monitoring", "▶️", "Start live cameras or analyse a video, then follow the results.",
      bool(sessions)),
+    ("pages/5_Ground_Truth.py", "Ground truth", "🏷️",
+     "Label what people in a video were really doing and check the behaviour cues against it.", None),
 ]
 for path, label, icon, text, done in steps:
     with st.container(border=True):
         link_col, text_col = st.columns([1, 4])
         with link_col:
             st.page_link(path, label=label, icon=icon)
-        text_col.markdown(f"{'✅' if done else '⬜'} {text}")
+        text_col.markdown(text if done is None else f"{'✅' if done else '⬜'} {text}")
 
 if active or queued:
     st.subheader("Now")

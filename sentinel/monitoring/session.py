@@ -5,6 +5,7 @@ posture and movement) on each analysed picture and records:
 - tracks: first and last time each tracker ID was seen,
 - visible periods: when each track was actually in view (short gaps bridged),
 - zone visits, posture periods and movement periods,
+- behaviour periods (database version 6): phone, talking, hands at work... from behaviour/monitor.py,
 and saves only what is new or may still change since the last save. All times are session seconds.
 Tracker IDs belong to one session; they are never worker identities.
 """
@@ -21,10 +22,20 @@ import numpy as np
 
 from sentinel import config
 from sentinel.activity.monitor import ActivityMonitor
+from sentinel.behaviour.monitor import BehaviourMonitor
+from sentinel.behaviour.phone import PhoneDetector
+from sentinel.behaviour.regions import WorkRegion
 from sentinel.monitoring.people import PeopleGallery, find_continuations
 from sentinel.monitoring.pipeline import FrameResult, process_frame
 from sentinel.storage import migrate
-from sentinel.storage.database import Database, SegmentRecord, SessionZone, TrackRecord
+from sentinel.storage.database import (
+    BehaviourRecord,
+    Database,
+    SegmentRecord,
+    SessionWorkRegion,
+    SessionZone,
+    TrackRecord,
+)
 from sentinel.vision.detector import DEFAULT_IMGSZ
 from sentinel.vision.tracker import LIVE_TRACKER_CONFIG, VIDEO_TRACKER_CONFIG
 from sentinel.zones.engine import EventEngine, ZoneDef
@@ -90,6 +101,19 @@ class VisiblePeriods:
         return changed
 
 
+def work_regions(zones: list[SessionZone], regions: list[SessionWorkRegion]) -> list[WorkRegion]:
+    """The session's work regions for BehaviourMonitor, with their zone's colour and work profile."""
+    by_zone = {zone.id: zone for zone in zones}
+    result = []
+    for region in regions:
+        zone = by_zone.get(region.session_zone_id)
+        if zone is None:
+            continue
+        result.append(WorkRegion(str(region.id), str(zone.id), region.name, region.kind, tuple(region.points),
+                                 zone.color, zone.work_profile))
+    return result
+
+
 class SessionRecorder:
     """Analysis state and recording of one session (live or video)."""
 
@@ -118,7 +142,16 @@ class SessionRecorder:
         self.labels: dict[int, str] = {}
         self._labels_read = -1e9
         self.gallery = PeopleGallery(session_id)  # a picture of each person, for Who is who
+        self.behaviour: BehaviourMonitor | None = None  # behaviour cues need database version 6
+        if config.BEHAVIOUR_ENABLED and db.schema_version() >= migrate.V6:
+            self.behaviour = BehaviourMonitor(
+                work_regions(zones, db.session_work_regions(session_id)),
+                config.LIVE_BEHAVIOUR_WINDOW_S if live else config.BEHAVIOUR_WINDOW_S,
+                lost_s,
+                PhoneDetector() if config.PHONE_DETECTION else None,
+            )
         self._visible, self._visits, self._postures, self._motions = Unsaved(), Unsaved(), Unsaved(), Unsaved()
+        self._behaviours = Unsaved()
 
     def process(self, frame: np.ndarray, frame_idx: int, t: float, model) -> FrameResult:
         """Analyse one picture. Call in time order."""
@@ -133,7 +166,7 @@ class SessionRecorder:
         clean = frame.copy()  # the zones are drawn onto frame
         result = process_frame(
             frame, frame_idx, t, model, self.engine, imgsz=self.imgsz, monitor=self.monitor, labels=self.labels,
-            tracker=self.tracker,
+            tracker=self.tracker, behaviour=self.behaviour,
         )
         self.gallery.update(clean, result.detections, t)
         self.last_t = t
@@ -146,6 +179,8 @@ class SessionRecorder:
         t = max(self.last_t, t)
         self.engine.update([], t, frame)
         self.monitor.update([], t, frame.shape[0])
+        if self.behaviour is not None:
+            self.behaviour.update(None, [], t)
         self.visible.update([], t)
         self.last_t = t
         self.people = 0
@@ -162,6 +197,9 @@ class SessionRecorder:
         visit_batch = self._visits.batch(engine.visits)
         posture_batch = self._postures.batch(monitor.segments)
         motion_batch = self._motions.batch(monitor.motion)
+        behaviour = self.behaviour
+        behaviour_batch = self._behaviours.batch(behaviour.segments) if behaviour is not None else []
+        open_behaviours = behaviour.current_segment_numbers() if behaviour is not None else set()
         self.db.save_session_progress(
             self.session_id,
             self.last_t,
@@ -172,11 +210,17 @@ class SessionRecorder:
             visit_batch,
             [SegmentRecord(s.segment_no, s.track_id, s.activity, s.start_s, s.end_s) for s in posture_batch],
             [SegmentRecord(motion_numbers[id(m)], m.track_id, m.state, m.start_s, m.end_s) for m in motion_batch],
+            [
+                BehaviourRecord(b.segment_no, b.track_id, b.behaviour, b.start_s, b.end_s, round(b.evidence, 3), b.detail)
+                for b in behaviour_batch
+            ],
         )
         self._visible.done(visible.periods, lambda p: p.seg_no in open_visible)
         self._visits.done(engine.visits, lambda visit: visit.exit_s is None)
         self._postures.done(monitor.segments, lambda s: s.segment_no in open_postures)
         self._motions.done(monitor.motion, lambda m: id(m) in open_motion)
+        if behaviour is not None:
+            self._behaviours.done(behaviour.segments, lambda b: b.segment_no in open_behaviours)
         self.gallery.write()
 
     def close(self, status: str, analysis_fps: float = 0.0, error: str | None = None) -> None:

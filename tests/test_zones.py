@@ -106,7 +106,9 @@ def check_v3_migration(folder: Path) -> None:
     db = Database(path)
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
-        migrate.rollback_v3(conn)  # a new database is at v3; step back to v2 for the test
+        while migrate.version(conn) > migrate.V3:  # a new database is at the latest version
+            migrate.rollback_latest(conn)
+        migrate.rollback_v3(conn)  # step back to v2 for the test
         check("rollback to v2 on an empty database", migrate.version(conn) == migrate.V2)
         conn.execute("INSERT INTO cameras (name) VALUES ('Camera 1')")
         for position, name in enumerate(("Restricted Zone A", "Zone 2")):

@@ -370,10 +370,10 @@ class Service:
         self.video = VideoWorker(self.db, lambda: bool(self.workers))
 
     def refresh(self) -> None:
-        """Start, stop or restart cameras after their settings, zones or zone workers changed. A restart
-        ends the camera's session, so the next one uses the new zones."""
+        """Start, stop or restart cameras after their settings, zones, zone workers or work regions changed.
+        A restart ends the camera's session, so the next one uses the new zones."""
         wanted = {camera.camera_id: camera for camera in self.db.load_cameras() if camera.enabled}
-        settings = {camera_id: (camera, repr(self.db.list_zones(camera_id))) for camera_id, camera in wanted.items()}
+        settings = {camera_id: (camera, self._zone_settings(camera_id)) for camera_id, camera in wanted.items()}
         for camera_id in list(self.workers):
             if settings.get(camera_id) != self._settings[camera_id]:
                 self.workers.pop(camera_id).close()
@@ -382,6 +382,11 @@ class Service:
                 log.info("%s: connecting", camera.name)
                 self.workers[camera_id] = CameraWorker(self.db, camera)
                 self._settings[camera_id] = settings[camera_id]
+
+    def _zone_settings(self, camera_id: int) -> str:
+        """The camera's zones and work regions: a change restarts its session with the new ones."""
+        regions = self.db.camera_work_regions(camera_id) if self.db.schema_version() >= migrate.V6 else []
+        return repr((self.db.list_zones(camera_id), regions))
 
     def run(self) -> None:
         self.db.service_started(os.getpid())

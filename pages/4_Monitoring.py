@@ -5,7 +5,9 @@ The runner (python service.py) does the analysis, so it continues when the brows
 are shown by their tracker number ("Person 7") until the operator says which worker they are (database
 version 5): for the whole track or from a moment on, or "not a worker". Corrections keep the history.
 Identified workers' time in each zone (presence, not work) is worked out from these identities by
-sentinel/monitoring/attribution.py whenever the page refreshes.
+sentinel/monitoring/attribution.py whenever the page refreshes. From database version 6 the runner also
+records behaviour cues (phone call, talking, hands at work area...; see sentinel/behaviour), shown with
+a reminder that the rules are not validated on manufacturing footage.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ sys.path.insert(0, str(BASE_DIR))
 
 from sentinel import config
 from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
+from sentinel.behaviour import labels as behaviour_labels
+from sentinel.behaviour.summary import engagement_seconds
 from sentinel.monitoring import attribution
 from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_activity, worker_zone_times
 from sentinel.monitoring.people import delete_people, find_continuations, load_tracks, person_picture
@@ -43,7 +47,7 @@ from sentinel.storage.database import (
     MonitoringSession,
     SessionError,
 )
-from sentinel.storage.migrate import V4, V5
+from sentinel.storage.migrate import V4, V5, V6
 from sentinel.ui.theme import CUSTOM_CSS
 from sentinel.vision.cameras import OFFLINE, ONLINE
 from sentinel.zones.presence import END_LEFT
@@ -79,6 +83,20 @@ ZONE_STATUS_LABELS = {
     attribution.STATUS_UNRECORDED: "Unknown: exit not recorded",
 }
 POSTURES = ((WALKING, "Walking"), (STANDING, "Standing"), (SITTING, "Sitting"), (UNKNOWN, "Posture unknown"))
+BEHAVIOURS = tuple((key, behaviour_labels.LABELS[key]) for key in behaviour_labels.BEHAVIOURS)
+ENGAGEMENTS = (
+    (behaviour_labels.ENGAGED, "Work cues"),
+    (behaviour_labels.NOT_ENGAGED, "No work cues"),
+    (behaviour_labels.IN_TRANSIT, "In transit"),
+    (behaviour_labels.NO_JUDGEMENT, "Cannot tell"),
+)
+BEHAVIOUR_NOTE = (
+    "Behaviour cues are rule-based judgements of body points over a few seconds (hand at the ear, a phone seen in "
+    "the hand, facing a nearby person, wrists in a work region). They have NOT been validated on manufacturing-floor "
+    "footage, can be wrong (a hand at the ear may be a scratch; two people at one bench may be working together), "
+    "and show what the body looked like, not output or productivity. Work cues: hands at a work area, or facing it "
+    "in a machine-tending or computer-work zone. Use them as pointers to check, not as verdicts."
+)
 
 st.set_page_config(page_title="AI Sentinel: Monitoring", page_icon="🛡️", layout="wide")
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -448,6 +466,74 @@ def people_table(session: MonitoringSession, facts: dict, links: dict[int, list[
     return pd.DataFrame(table)
 
 
+def behaviour_detail(row: dict) -> str:
+    detail = row.get("detail") or {}
+    parts = []
+    if detail.get("region"):
+        parts.append(f"at {detail['region']}")
+    if detail.get("partner") is not None:
+        parts.append(f"with Person {detail['partner']}")
+    if detail.get("phone_checks"):
+        parts.append(f"phone seen in {detail.get('phone_seen', 0)} of {detail['phone_checks']} checks")
+    if detail.get("reason"):
+        parts.append(detail["reason"])
+    return ", ".join(parts)
+
+
+def behaviour_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]], zones: list) -> pd.DataFrame:
+    """One row per tracked person: seconds per behaviour and per engagement class."""
+    profiles = {zone.id: zone.work_profile for zone in zones}
+    engaged = engagement_seconds(facts["behaviours"], facts["visits"], profiles, session.processed_until_s)
+    seconds: dict[int, dict[str, float]] = {}
+    for row in facts["behaviours"]:
+        per = seconds.setdefault(row["track_id"], {})
+        per[row["behaviour"]] = per.get(row["behaviour"], 0.0) + max(0.0, row["end_s"] - row["start_s"])
+    table = []
+    for track_id in sorted(seconds):
+        line = {"Person": f"Person {track_id}"}
+        if identity:
+            line["Worker"] = identity_text(session, links.get(track_id, []))
+        line.update({label: duration(seconds[track_id].get(key, 0.0)) for key, label in BEHAVIOURS})
+        line.update({label: duration(engaged.get(track_id, {}).get(key, 0.0)) for key, label in ENGAGEMENTS})
+        table.append(line)
+    return pd.DataFrame(table)
+
+
+def worker_behaviour_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    """One row per identified worker: seconds per behaviour over all their tracker numbers."""
+    rows = [{"track_id": b["track_id"], "posture": b["behaviour"], "start_s": b["start_s"], "end_s": b["end_s"]}
+            for b in facts["behaviours"]]
+    return pd.DataFrame(
+        [
+            {
+                "Worker": row.worker_name,
+                "Worker ID": row.worker_code,
+                "Tracked as": ", ".join(f"Person {track_id}" for track_id in row.track_ids),
+                **{label: duration(row.posture_s.get(key, 0.0)) for key, label in BEHAVIOURS},
+            }
+            for row in worker_activity(facts["visible"], rows, [l for t in links.values() for l in t])
+        ]
+    )
+
+
+def behaviour_periods_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "Person": f"Person {b['track_id']}",
+                **({"Worker": identity_text(session, links.get(b["track_id"], []))} if identity else {}),
+                "Behaviour": behaviour_labels.LABELS.get(b["behaviour"], b["behaviour"]),
+                "From": moment(session, b["start_s"]),
+                "To": moment(session, b["end_s"]),
+                "Duration": duration(b["end_s"] - b["start_s"]),
+                "Evidence": f"{b['evidence']:.0%}" if b["behaviour"] != behaviour_labels.UNCLEAR else "",
+                "Details": behaviour_detail(b),
+            }
+            for b in facts["behaviours"]
+        ]
+    )
+
+
 def piece_worker(piece: VisitPiece) -> str:
     if piece.identity == attribution.IDENTIFIED:
         return f"{piece.worker_name} ({piece.worker_code})"
@@ -601,6 +687,24 @@ def session_view(session_id: int) -> None:
                     st.caption("Each identified worker over all the numbers they were tracked under, counted once "
                                "where those overlap. Posture is how the body looked (walking, standing, sitting); "
                                "it does not show whether the person was working.")
+            if facts["behaviours"]:
+                st.markdown("**Behaviour cues**")
+                st.dataframe(behaviour_table(session, facts, links, zones), hide_index=True, width="stretch")
+                if identity:
+                    by_worker = worker_behaviour_table(session, facts, links)
+                    if not by_worker.empty:
+                        st.markdown("**Behaviour cues by worker**")
+                        st.dataframe(by_worker, hide_index=True, width="stretch")
+                st.caption(BEHAVIOUR_NOTE)
+                with st.expander(f"Behaviour periods ({len(facts['behaviours'])})"):
+                    st.dataframe(behaviour_periods_table(session, facts, links), hide_index=True, width="stretch")
+                    st.caption("Evidence: the largest share of the few-second window that showed the cue. It is not a "
+                               "probability.")
+            elif db.schema_version() < V6:
+                st.caption("Behaviour cues (phone, talking, hands at work) need the database update to version 6.")
+            elif not db.session_work_regions(session.id):
+                st.caption("No behaviour periods yet. Tip: draw work regions on the Zones page; without them only "
+                           "phone, talking and moving can be judged.")
             if facts["visits"]:
                 pieces = attribute_visits(
                     facts["visits"], [link for track in links.values() for link in track], zones,

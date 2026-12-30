@@ -39,3 +39,6 @@ Thumbs.db
 
 # Regression results of the latest check (the baseline itself is tests/baseline/*.json)
 tests/baseline/current/
+
+# Evaluation reports of ground-truth datasets (generated; the dataset.json files are kept)
+datasets/*/reports/

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import cv2
 
+from sentinel.behaviour.regions import WorkRegion, draw_regions
 from sentinel.zones.engine import draw_zone_overlay, hex_to_bgr
 from sentinel.zones.geometry import ZoneConfigError, polygon_to_pixels, validate_polygon
 
@@ -40,6 +41,33 @@ def draw_zone_editor(frame_bgr, zones: list[dict], selected_id):
                     frame_bgr, str(number), (center[0] + 9, center[1] - 9),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA,
                 )
+    return frame_bgr
+
+
+def draw_region_editor(frame_bgr, regions: list[dict], selected_id, show_corners: bool):
+    """Draw work regions (dicts like zones, plus the colour of their zone) as dashed outlines with a
+    name tag. The selected region is drawn last, thicker, with numbered corners when show_corners."""
+    height, width = frame_bgr.shape[:2]
+    for region in [r for r in regions if r["id"] != selected_id] + [r for r in regions if r["id"] == selected_id]:
+        points = region["points"]
+        if not points:
+            continue
+        color = hex_to_bgr(region["color"])
+        if len(points) >= 3:
+            draw_regions(frame_bgr, [WorkRegion(str(region["id"]), "", region["name"].strip() or "Unnamed region",
+                                                "", tuple(points), region["color"])])
+        pixels = polygon_to_pixels(points, width, height)
+        if region["id"] == selected_id:
+            if len(pixels) >= 2:
+                cv2.polylines(frame_bgr, [pixels.reshape(-1, 1, 2)], len(pixels) >= 3, color, 2, cv2.LINE_AA)
+            if show_corners:
+                for number, (x, y) in enumerate(pixels, start=1):
+                    center = (int(x), int(y))
+                    cv2.rectangle(frame_bgr, (center[0] - 5, center[1] - 5), (center[0] + 5, center[1] + 5),
+                                  (255, 255, 255), cv2.FILLED)
+                    cv2.rectangle(frame_bgr, (center[0] - 5, center[1] - 5), (center[0] + 5, center[1] + 5), color, 2)
+                    cv2.putText(frame_bgr, str(number), (center[0] + 8, center[1] - 8),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
     return frame_bgr
 
 

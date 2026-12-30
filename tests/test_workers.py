@@ -97,7 +97,7 @@ def check_database_versions(folder: Path) -> None:
     check("a brand-new database is created at the latest version", fresh.schema_version() == migrate.LATEST)
     with closing(sqlite3.connect(fresh.path)) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    check("a brand-new database has the tables the app uses", {"cameras", "zones", "workers", "runs", "visits", "events", "activities"} <= tables)
+    check("a brand-new database has the tables the app uses", {"cameras", "zones", "workers", "sessions", "zone_visits", "identity_links", "work_regions", "behaviour_segments"} <= tables)
     check("a brand-new database has no retired tables", not {"shifts", "assignments", "station_hours", "station_totals"} & tables)
     check("opening it again keeps the latest version", Database(fresh.path).schema_version() == migrate.LATEST)
 

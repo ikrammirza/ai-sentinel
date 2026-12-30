@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from sentinel.behaviour.labels import PICTURE_LABELS
+
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
 
@@ -82,8 +84,8 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
     """Return a copy of the frame with boxes, class labels and confidence drawn.
 
     Person detections that carry a 'track_id' are labelled like 'Person 3 PERSON 87%', or
-    'Person 3 SITTING' when they also carry an 'activity'. A 'name' (the assigned worker, ASCII)
-    replaces 'Person 3'.
+    'Person 3 SITTING' when they also carry an 'activity', followed by '| PHONE CALL' when they carry a
+    'behaviour' (see behaviour/labels.py). A 'name' (the assigned worker, ASCII) replaces 'Person 3'.
     """
     annotated = frame_bgr.copy()
     height, width = annotated.shape[:2]
@@ -103,6 +105,9 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
             activity = det.get("activity")
             who = det.get("name") or f"Person {track_id}"
             text = f"{who} {activity.upper() if activity else text}"
+            behaviour = PICTURE_LABELS.get(det.get("behaviour") or "", "")
+            if behaviour:
+                text = f"{text} | {behaviour}"
 
         (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
         pad = 3

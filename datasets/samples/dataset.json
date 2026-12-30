@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "name": "samples",
+  "description": "Development set of short stock and demo clips that were already in the project folder. NONE of it is manufacturing-floor footage from our plant. It exists to exercise the labelling and evaluation pipeline; results on it say nothing about accuracy on real manufacturing work. Labels were made by the AI assistant from frames inspected at 0.5-1 s steps; boundaries are accurate to about 0.5 s. The video files are not in git.",
+  "videos": [
+    {
+      "id": "cnc_operator_stock",
+      "path": "videos/machine operating video.mp4",
+      "source_kind": "sample",
+      "source": "Stock clip of a CNC milling machine operator, found in the project's videos folder. Origin not recorded.",
+      "licence": "Unknown. Do not redistribute until the licence is known.",
+      "department": "cnc_milling",
+      "camera_view": "High angle from behind and beside the operator; the camera moves slowly (dolly and zoom).",
+      "notes": "Because the camera moves, the fixed work regions match the control box and the machine table only approximately. Operator uses the control box from 0 s, reaches into the machine (vise and spindle) from about 14.5 s, steps back from about 20.5 s, and is at the control box again from about 22.5 s.",
+      "work_regions": [
+        {"name": "Control box", "kind": "machine_panel", "points": [[0.31, 0.62], [0.48, 0.66], [0.48, 0.8], [0.31, 0.78]]},
+        {"name": "Machine table", "kind": "machine_load", "points": [[0.27, 0.15], [0.5, 0.15], [0.5, 0.55], [0.27, 0.55]]}
+      ],
+      "segments": [
+        {"subject": "operator", "label": "working", "start_s": 0.0, "end_s": 20.5, "anchor": [0.27, 0.6], "labelled_by": "AI assistant (frame inspection)", "note": "Hands on the control box until about 14.5 s, then inside the machine."},
+        {"subject": "operator", "label": "moving", "start_s": 20.5, "end_s": 22.5, "anchor": [0.35, 0.55], "labelled_by": "AI assistant (frame inspection)", "note": "Turns and steps back to the control box."},
+        {"subject": "operator", "label": "working", "start_s": 22.5, "end_s": 28.0, "anchor": [0.3, 0.6], "labelled_by": "AI assistant (frame inspection)", "note": "Hands on the control box."}
+      ],
+      "added_at": "2026-12-30T00:00:00+00:00"
+    },
+    {
+      "id": "control_room_stock",
+      "path": "test1.mp4",
+      "source_kind": "sample",
+      "source": "Stock clip of three people in a security control room (green-screen monitors), found in the project folder. Origin not recorded.",
+      "licence": "Unknown. Do not redistribute until the licence is known.",
+      "department": "none",
+      "camera_view": "Eye level, slow camera movement; letterboxed (black bars).",
+      "notes": "Only 5 s long. The man at the back talks into a handheld radio held at his mouth for about the first 2 s, then turns to the screens with his back to the camera (left unlabelled: what he does cannot be seen). The man on the right reads a tablet held in both hands; COCO has no tablet class, so the phone detector may not find it.",
+      "work_regions": [
+        {"name": "Desk keyboard", "kind": "keyboard", "points": [[0.3, 0.78], [0.5, 0.78], [0.5, 0.9], [0.3, 0.9]]},
+        {"name": "Desk monitor", "kind": "screen", "points": [[0.21, 0.5], [0.42, 0.5], [0.42, 0.72], [0.21, 0.72]]}
+      ],
+      "segments": [
+        {"subject": "radio_man", "label": "phone_call", "start_s": 0.0, "end_s": 2.0, "anchor": [0.38, 0.35], "labelled_by": "AI assistant (frame inspection)", "note": "Handheld radio held at the mouth (below the shoulder line), talking into it; labelled as a call."},
+        {"subject": "tablet_man", "label": "phone_use", "start_s": 0.0, "end_s": 5.0, "anchor": [0.76, 0.45], "labelled_by": "AI assistant (frame inspection)", "note": "Reading a tablet (handheld device) held in both hands."},
+        {"subject": "desk_man", "label": "working", "start_s": 0.0, "end_s": 5.0, "anchor": [0.25, 0.8], "labelled_by": "AI assistant (frame inspection)", "note": "Seated at the desk facing his monitor, one hand on the desk by the keyboard; typing itself is not visible."}
+      ],
+      "added_at": "2026-12-30T00:00:00+00:00"
+    },
+    {
+      "id": "corridor_stock",
+      "path": "videos/testing video.mp4",
+      "source_kind": "sample",
+      "source": "Watermarked stock preview (iStock by Getty Images) of a staged break-in in a hotel corridor, found in the project's videos folder.",
+      "licence": "Watermarked preview; not licensed for production use.",
+      "department": "none",
+      "camera_view": "Overhead CCTV-style wide angle, black and white, fixed camera.",
+      "notes": "Not a work task. Included only as a fixed-camera example of walking and of crouching with the hands held at one spot (the door lock), which the hands-at-work-area rule treats like hands at a bench. The time after 25 s is unlabelled (door opens, motion blur). The door lock region was first drawn too high and was corrected after the pose output showed the wrists just below it.",
+      "work_regions": [
+        {"name": "Door lock", "kind": "other", "points": [[0.7, 0.46], [0.88, 0.46], [0.88, 0.78], [0.7, 0.78]]}
+      ],
+      "segments": [
+        {"subject": "person", "label": "moving", "start_s": 12.0, "end_s": 14.5, "anchor": [0.47, 0.17], "labelled_by": "AI assistant (frame inspection)", "note": "Walks down the corridor towards the camera."},
+        {"subject": "person", "label": "working", "start_s": 15.0, "end_s": 25.0, "anchor": [0.62, 0.5], "labelled_by": "AI assistant (frame inspection)", "note": "Hands at the door lock, standing then crouched. Labelled 'working' only in the geometric sense (hands busy at one spot)."}
+      ],
+      "added_at": "2026-12-30T00:00:00+00:00"
+    }
+  ]
+}

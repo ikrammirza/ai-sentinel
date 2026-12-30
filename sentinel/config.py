@@ -97,10 +97,66 @@ DEFAULT_WORK_TYPE = "machine"
 STATION_AWAY_S = 300.0  # stored with new zones; no longer raises an alert
 
 # ---------- Zones page ----------
-# Work profile per zone (stored value -> label). Engagement rules use it from Phase 4 Step 6 on.
-WORK_PROFILES: dict[str, str] = {"hands_on": "Hands-on", "machine_tending": "Machine tending"}
+# Work profile per zone (stored value -> label). The behaviour summary (behaviour/labels.py) uses it.
+# Departments: CNC milling and injection moulding -> machine tending; tool room, manual work, cutting
+# and packing -> hands-on; design and programming -> computer work.
+WORK_PROFILES: dict[str, str] = {
+    "hands_on": "Hands-on",
+    "machine_tending": "Machine tending",
+    "computer_work": "Computer work",
+}
 DEFAULT_WORK_PROFILE = "hands_on"
 ZONE_NAME_MAX = 40
+
+# ---------- Work regions (inside zones) ----------
+# Parts of a station where the hands or the eyes are when someone works there. A zone is the floor
+# area (where the feet are); a work region is drawn where the panel, bench or keyboard is in the
+# picture, so it may lie outside the zone's floor polygon.
+WORK_REGION_KINDS: dict[str, str] = {
+    "machine_panel": "Machine control panel",
+    "machine_load": "Machine door / loading area",
+    "bench": "Workbench",
+    "keyboard": "Keyboard / desk",
+    "screen": "Screen",
+    "material": "Material / packing area",
+    "other": "Other work area",
+}
+DEFAULT_WORK_REGION_KIND = "bench"
+WORK_REGION_NAME_MAX = 40
+
+# ---------- Behaviour cues (rule-based, Phase B) ----------
+# Geometric rules on body points, plus a phone detector on person crops. These are NOT validated on
+# manufacturing footage; they describe what the body looked like, not how productive someone was.
+BEHAVIOUR_ENABLED = True
+BEHAVIOUR_WINDOW_S = 4.0  # video seconds of cues looked at for each decision
+LIVE_BEHAVIOUR_WINDOW_S = 6.0  # longer for live cameras, which are analysed about 3 times a second
+BEHAVIOUR_CONFIRM_S = 1.5  # a new behaviour must last this long before it is accepted
+FACE_POINT_CONF = 0.5  # nose, eyes and ears
+WRIST_CONF = 0.35  # wrists near the face are often found with lower confidence
+HAND_EAR_MAX_DISTANCE = 0.45  # torso lengths between a wrist and the ear (or head) for "hand at ear"
+HEAD_DOWN_RISE = 0.22  # nose less than this many torso lengths above the shoulders: head bowed
+LOOK_MAX_ANGLE = 40.0  # degrees between where the face points and a work region for "facing it"
+CALL_SHARE = 0.5  # part of the window with a hand at the ear for "on a call"
+CHAT_SHARE = 0.6  # part of the window facing a nearby person for "talking with someone"
+HANDS_SHARE = 0.35  # part of the window with a wrist in a work region for "hands at work area"
+LOOK_SHARE = 0.5  # part of the window facing a work region for "facing work area"
+CHAT_MAX_DISTANCE = 3.0  # torso lengths between two people's shoulders
+CHAT_MAX_SIZE_RATIO = 1.35  # bigger size differences mean one person is further away than the other
+CHAT_FACING_ANGLE = 60.0  # degrees between where a face points and the other person
+# Phone detector (COCO "cell phone", class 67 of yolov8n.pt). It runs on a crop around one person,
+# only when the pose suggests a phone (hand at ear, or head down with a hand in front of the body).
+PHONE_DETECTION = True
+PHONE_MODEL_NAME = "yolov8n.pt"
+PHONE_CLASS_ID = 67
+PHONE_MIN_CONFIDENCE = 0.25
+PHONE_IMGSZ = 320  # small crops are enlarged to this size, which helps with small phones
+PHONE_CHECK_INTERVAL_S = 1.0  # at most one check per person per this many video seconds
+PHONE_MAX_CHECKS_PER_FRAME = 2
+PHONE_HAND_DISTANCE = 0.6  # torso lengths between a phone and a wrist (or the head)
+
+# ---------- Ground truth (Phase A) ----------
+DATASET_DIR = BASE_DIR / "datasets"  # one folder per labelled dataset; the videos stay outside git
+EVAL_STEP_S = 0.5  # labelled periods are scored every this many seconds
 
 REJOIN_GAP_S = 10.0  # a lost person who reappears within this time is the same visit...
 REJOIN_MAX_DISTANCE = 0.75  # ...when this close to the same place (in person heights)
