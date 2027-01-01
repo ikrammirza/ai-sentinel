@@ -6,8 +6,8 @@ can be shared between Streamlit sessions.
 Schema versions: a brand-new database file is created directly at the latest version. An existing
 database is never migrated on opening; that is done by hand with sentinel/storage/migrate.py, which
 backs it up first. The worker methods need version 2, the zone methods version 3, the
-monitoring session methods version 4, the identity methods version 5, and the work region and
-behaviour methods version 6.
+monitoring session methods version 4, the identity methods version 5, the work region and
+behaviour methods version 6, and objects and object interactions version 7.
 """
 
 from __future__ import annotations
@@ -185,6 +185,36 @@ class SessionWorkRegion:
     name: str
     kind: str
     points: list[tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class ObjectRecord:
+    """An object found in a session's pictures (see objects/scene.py)."""
+
+    object_no: int
+    label: str
+    category: str
+    box: list[float]  # normalized x1, y1, x2, y2
+    first_s: float
+    last_s: float
+    sightings: int
+    confidence: float
+
+
+@dataclass(frozen=True)
+class InteractionRecord:
+    """An interaction of one track with an object (see objects/interactions.py)."""
+
+    seg_no: int
+    track_id: int
+    object_no: int | None
+    label: str
+    category: str
+    kind: str
+    description: str
+    start_s: float
+    end_s: float
+    evidence: float
 
 
 @dataclass(frozen=True)
@@ -902,10 +932,12 @@ class Database:
         postures: list[SegmentRecord],
         motions: list[SegmentRecord],
         behaviours: list[BehaviourRecord] | None = None,
+        objects: list[ObjectRecord] | None = None,
+        interactions: list[InteractionRecord] | None = None,
     ) -> None:
         """Store what changed since the last save. Records saved again replace the earlier copy, so
         open periods can be saved repeatedly as they grow. A visit's zone_id is the session zone id.
-        behaviours need version 6."""
+        behaviours need version 6, objects and interactions version 7."""
         with self._connect() as conn:
             conn.execute(
                 "UPDATE sessions SET processed_until_s = ?, people = ?, analysis_fps = ?, updated_at = ? WHERE id = ?",
@@ -946,11 +978,29 @@ class Database:
                         for b in behaviours
                     ],
                 )
+            if objects:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO session_objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (session_id, o.object_no, o.label, o.category, json.dumps(o.box), o.first_s, o.last_s,
+                         o.sightings, o.confidence)
+                        for o in objects
+                    ],
+                )
+            if interactions:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO object_interactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (session_id, i.seg_no, i.track_id, i.object_no, i.label, i.category, i.kind, i.description,
+                         i.start_s, i.end_s, i.evidence)
+                        for i in interactions
+                    ],
+                )
 
     def session_facts(self, session_id: int) -> dict[str, list[dict]]:
         """Everything recorded for a session, for the Monitoring page: tracks, visible, visits
-        (with the zone name), postures, motions and behaviours (version 6; [] before), each as a list
-        of plain rows in time order."""
+        (with the zone name), postures, motions, behaviours (version 6; [] before), objects and
+        interactions (version 7; [] before), each as a list of plain rows in time order."""
         with self._connect() as conn:
             def rows(query: str) -> list[dict]:
                 return [dict(r) for r in conn.execute(query, (session_id,))]
@@ -963,8 +1013,22 @@ class Database:
                 )
                 for row in behaviours:
                     row["detail"] = json.loads(row["detail"] or "{}")
+            objects, interactions = [], []
+            if migrate.version(conn) >= migrate.V7:
+                objects = rows(
+                    "SELECT object_no, label, category, box, first_s, last_s, sightings, confidence "
+                    "FROM session_objects WHERE session_id = ? ORDER BY object_no"
+                )
+                for row in objects:
+                    row["box"] = json.loads(row["box"] or "[]")
+                interactions = rows(
+                    "SELECT seg_no, track_id, object_no, label, category, kind, description, start_s, end_s, evidence "
+                    "FROM object_interactions WHERE session_id = ? ORDER BY start_s"
+                )
             return {
                 "behaviours": behaviours,
+                "objects": objects,
+                "interactions": interactions,
                 "tracks": rows("SELECT track_id, first_s, last_s FROM tracks WHERE session_id = ? ORDER BY track_id"),
                 "visible": rows(
                     "SELECT seg_no, track_id, start_s, end_s FROM track_segments WHERE session_id = ? ORDER BY start_s"

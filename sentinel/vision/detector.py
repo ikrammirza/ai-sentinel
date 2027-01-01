@@ -29,6 +29,17 @@ CLASS_COLORS_BGR: dict[str, tuple[int, int, int]] = {"person": (151, 220, 61)}
 DEFAULT_COLOR_BGR = (200, 200, 200)
 
 
+# Behaviours that the picture shows instead of the person's object interaction.
+OUTRANK_INTERACTION = ("phone_call", "phone_use", "chatting")
+INTERACTION_LABEL_MAX = 36
+
+
+def _ascii_upper(text: str, limit: int) -> str:
+    """Upper-case ASCII (the video font has no other letters), cut to limit characters."""
+    clean = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in text).upper()
+    return clean if len(clean) <= limit else clean[: limit - 3] + "..."
+
+
 class DetectorError(Exception):
     """Raised when the model cannot be loaded or inference fails."""
 
@@ -85,7 +96,8 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
 
     Person detections that carry a 'track_id' are labelled like 'Person 3 PERSON 87%', or
     'Person 3 SITTING' when they also carry an 'activity', followed by '| PHONE CALL' when they carry a
-    'behaviour' (see behaviour/labels.py). A 'name' (the assigned worker, ASCII) replaces 'Person 3'.
+    'behaviour' (see behaviour/labels.py), or by their object 'interaction' ('| OPERATING THE CNC LATHE
+    MACHINE') unless the behaviour is a phone or a conversation. A 'name' (the assigned worker, ASCII) replaces 'Person 3'.
     """
     annotated = frame_bgr.copy()
     height, width = annotated.shape[:2]
@@ -106,6 +118,8 @@ def draw_detections(frame_bgr: np.ndarray, detections: list[dict]) -> np.ndarray
             who = det.get("name") or f"Person {track_id}"
             text = f"{who} {activity.upper() if activity else text}"
             behaviour = PICTURE_LABELS.get(det.get("behaviour") or "", "")
+            if det.get("interaction") and det.get("behaviour") not in OUTRANK_INTERACTION:
+                behaviour = _ascii_upper(det["interaction"], INTERACTION_LABEL_MAX)
             if behaviour:
                 text = f"{text} | {behaviour}"
 

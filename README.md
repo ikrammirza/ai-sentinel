@@ -310,6 +310,50 @@ Behaviour shorter than about 2-3 s (a quick step back, a glance at a phone) is s
 
 ---
 
+## Automatic objects and interactions
+
+From database version 7, monitoring **finds objects by itself** and records **who interacts with which object, for how long, and what that looked like** (`sentinel/objects/`). No work regions or per-object rules are needed; drawn work regions still work, for things a detector does not find (a flat machine panel).
+
+**Which objects:** the names in `sentinel/objects/objects.txt`, one per line (machines, hand tools, measuring instruments, benches and fixtures, material handling equipment, containers, materials and parts, computers, control panels, plant equipment, safety equipment, chairs). Edit the list freely; each name gets a category from keyword rules in `sentinel/objects/vocabulary.py`, and the category decides how an interaction is recognised and put into words.
+
+**How objects are found:** YOLO-World (`yolov8s-worldv2.pt`), an open-vocabulary detector that looks for whatever names it is given, with no training. The whole picture is searched every 3 video seconds for uploaded videos and every 10 s for live cameras (machines and benches do not move), and the area around each person every 1.5 s for small objects in their hands. Sightings are merged into numbered objects (`CNC lathe machine #2`); an object counts once it is seen twice (or once with high confidence) and is forgotten after three searches without it, unless someone stands in front of it.
+
+**How interactions are recognised** (one rule per kind of contact, for every object):
+
+| Interaction | Judged from | Example |
+|---|---|---|
+| Hands on | A wrist on the object's box (the smallest one, so the keyboard and not the desk under it), for half of the last 3 s and at least 1 s. Not for things that are only watched (monitors, indicator lights, signs), and not when the person stands behind the object (their box ends above its bottom). | operating the CNC lathe machine, working at the workbench, typing on the keyboard |
+| Holding | A small object (tool, instrument, part, box) found at a wrist in two hand searches in a row. | using the torque wrench, measuring with the vernier caliper, carrying the cardboard box |
+| Sitting | A hip on a chair. | sitting on the chair |
+| Looking at | The face pointing at a machine, control panel or computer, not walking. | looking at the computer monitor, watching the CNC milling machine |
+
+An interaction ends 2 s after its cue was last seen. Thresholds are in `config.py` under *Automatic objects and interactions*.
+
+**Where to see it:** the labelled picture outlines the objects (green while someone has their hands on them) and adds the interaction to the person's label, for example `Ravi STANDING | OPERATING THE CNC LATHE MACHINE` (a phone call or a conversation is shown instead when there is one). On **Monitoring**, the session view shows **What people did with objects** (each activity, how often, total time) per person and per identified worker, every **interaction period**, and every **object found** with how long it was in use and by whom. Detected objects also act as work regions for the behaviour cues, so *Hands at work area* and *Facing work area* work without drawing anything.
+
+**Setting it up:**
+
+1. Update the database to version 7 (stop the app and monitoring first; the command backs up the database):
+   ```powershell
+   python -m sentinel.storage.migrate "outputs\sentinel.db" --confirm-real
+   ```
+2. Build the object model for the list once (needs internet and `git`: ultralytics installs the CLIP package from GitHub and downloads the YOLO-World weights and the CLIP text model, about 400 MB together):
+   ```powershell
+   python -m sentinel.objects.prepare
+   python -m sentinel.objects.prepare --test test.jpg   # optional: list what it finds in a picture
+   ```
+   The model is saved under `outputs/models/` and rebuilt when `objects.txt` changes. Copy that folder with the project to run on a PC without internet. Without this step, monitoring builds the model on its first search; if that fails, it falls back to the few objects the COCO model knows (keyboard, laptop, mouse, monitor, chair, scissors, knife, bottle, cup, book) and logs why.
+
+**Computing time:** a whole-picture search with YOLO-World takes much longer than the pose model on a CPU, which is why it runs only every few seconds; expect a short stall in the picture rate at each search on slow PCs. `yolov8s-worldv2.pt` is the smallest model; `-m-` or `-l-` find more but are slower. Lower `OBJECT_IMGSZ` or raise the search intervals in `config.py` if a live camera falls behind.
+
+**Limits (read before relying on it):**
+- **Not validated on manufacturing-floor footage.** Open-vocabulary detectors are weaker on rare industrial names than on everyday ones, and confuse similar names (MIG and TIG welding machine, ring spanner and socket wrench); the name shown is the model's best guess. Tiny items (washers, rivets, feeler gauges, sensors) are rarely found from a ceiling camera.
+- The words describe the **kind of object and the kind of contact**, not the task: "operating the CNC lathe machine" means hands on the machine, not that a part was machined. Recognising actual tasks (loading a part, tightening a bolt) needs a model trained on labelled clips of your own work (Phase C's review labels are meant for that).
+- Everything is judged in the 2-D picture: a hand in front of an object can look like a hand on it. The "behind it" check catches the common case, not every case.
+- An object that is not in the list is never found (a tablet held in the hands is not; add "tablet" to the list if it matters).
+
+---
+
 ## Ground truth and evaluation
 
 The **Ground truth** page (`pages/5_Ground_Truth.py`, code in `sentinel/groundtruth/`) is where behaviour cues are checked against what people were really doing.
@@ -410,9 +454,10 @@ This checks identity carry-over: which later tracker number continues an earlier
 python tests/test_behaviour.py
 python tests/test_multizone.py
 python tests/test_groundtruth.py
+python tests/test_objects.py
 ```
 
-These check the behaviour cue rules on synthetic body points (they pin the rules, not their accuracy on real footage); several independent zones with their own settings and work regions through storage, session copies and the zone engine, plus the version 6 migration; and the ground-truth dataset format, person matching and scoring.
+These check the behaviour cue rules on synthetic body points (they pin the rules, not their accuracy on real footage); several independent zones with their own settings and work regions through storage, session copies and the zone engine, plus the version 6 migration; the ground-truth dataset format, person matching and scoring; and automatic objects and interactions with a fake detector (object categories and wording, merging sightings into objects, when an interaction starts and ends, holding, the version 7 migration and storage).
 
 ### Suggested manual checks
 

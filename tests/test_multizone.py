@@ -153,7 +153,8 @@ def check_v6_migration(folder: Path) -> None:
     cam = new_camera(db, "Camera 1")
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
-        migrate.rollback_v6(conn)  # a new database is at v6; step back to v5 with data in it
+        migrate.rollback_v7(conn)  # a new database is at the latest version; step back to v5 with data in it
+        migrate.rollback_v6(conn)
         check("rollback to v5 on a database without regions", migrate.version(conn) == migrate.V5)
     zone = db.save_zone(cam, None, "Press", LEFT, "#FFC800", "machine_tending")
     session = db.create_video_session(cam, "a.mp4", "a.mp4")
@@ -163,8 +164,8 @@ def check_v6_migration(folder: Path) -> None:
     db.save_session_progress(session, 1.0, 0, 0.0, [], [], [], [], [], None)  # what the v5 runner does
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.row_factory = sqlite3.Row
-        migrate.upgrade(conn)
-        check("upgrade from v5 reaches v6", migrate.version(conn) == migrate.V6 == migrate.LATEST)
+        migrate.upgrade(conn, migrate.V6)
+        check("upgrade from v5 reaches v6", migrate.version(conn) == migrate.V6)
     check("zones and sessions are kept", [z.name for z in db.list_zones(cam)] == ["Press"] and db.get_session(session) is not None)
     db.save_work_region(zone, None, "Panel", "machine_panel", PANEL)
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:

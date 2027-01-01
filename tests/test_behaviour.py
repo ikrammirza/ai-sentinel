@@ -139,7 +139,7 @@ def check_decide() -> None:
           decide(samples(12, face="right", right_wrist=(450, 290)), True).behaviour == labels.ATTENDING)
     check("hands visible, no cue: idle", decide(samples(12, face="left", right_wrist=(450, 290)), True).behaviour == labels.IDLE)
     no_regions = decide(samples(12, face="left", right_wrist=(450, 290)), False)
-    check("no work regions drawn: unclear, not idle", no_regions.behaviour == labels.UNCLEAR and no_regions.detail["reason"] == "no work regions drawn")
+    check("no work regions drawn: unclear, not idle", no_regions.behaviour == labels.UNCLEAR and no_regions.detail["reason"] == "no work regions or objects")
     hidden = decide(samples(12, face="left"), True)
     check("hands hidden: unclear", hidden.behaviour == labels.UNCLEAR and hidden.detail["reason"] == "hands not visible")
     walking = [Sample(s.t, s.cues, walking=True) for s in samples(12, right_wrist=(450, 290))]

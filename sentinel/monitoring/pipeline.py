@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from sentinel.activity.monitor import ActivityMonitor
+from sentinel.activity.posture import WALKING
 from sentinel.behaviour.monitor import BehaviourMonitor
 from sentinel.behaviour.regions import draw_regions
 from sentinel.vision.detector import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, draw_detections
@@ -24,6 +25,8 @@ from sentinel.vision.video import VideoProcessingError
 
 if TYPE_CHECKING:  # pragma: no cover
     from ultralytics import YOLO
+
+    from sentinel.objects.watcher import ObjectWatcher
 
 
 @dataclass
@@ -50,11 +53,14 @@ def process_frame(
     labels: dict[int, str] | None = None,
     tracker: str = TRACKER_CONFIG,
     behaviour: BehaviourMonitor | None = None,
+    objects: "ObjectWatcher | None" = None,
 ) -> FrameResult:
     """Track, evaluate and annotate one picture. Call in time order for each camera or video.
     labels: track_id -> the assigned worker's name, drawn instead of the track number.
     behaviour: judges behaviour cues (phone, talking, hands at work); it needs a pose model and sees
-    the picture before anything is drawn on it."""
+    the picture before anything is drawn on it.
+    objects: finds objects and who interacts with them; it also sees the clean picture, and its objects
+    become work regions for behaviour."""
     started = time.perf_counter()
     detections = track_objects(model, frame, conf, imgsz, tracker)
     infer_ms = (time.perf_counter() - started) * 1000.0
@@ -70,6 +76,18 @@ def process_frame(
             if det["track_id"] in activities:
                 det["activity"] = activities[det["track_id"]][0]
 
+    walking = None
+    if monitor is not None:
+        walking = {tid: state[0] == WALKING for tid, state in monitor.current().items()}
+    if objects is not None:  # before drawing: object searches look at the clean picture
+        objects.update(frame, detections, timestamp_s, walking)
+        interactions = objects.picture_labels()
+        for det in detections:
+            if det.get("track_id") in interactions:
+                det["interaction"] = interactions[det["track_id"]]
+        if behaviour is not None:
+            behaviour.set_object_regions(objects.work_regions())
+
     if behaviour is not None:  # before drawing: phone checks look at the clean picture
         behaviour.update(frame, detections, timestamp_s, monitor.current() if monitor is not None else None)
         behaviours = behaviour.current()
@@ -79,7 +97,9 @@ def process_frame(
 
     background = engine.draw_zones(frame)
     if behaviour is not None and behaviour.regions:
-        draw_regions(background, behaviour.regions)
+        draw_regions(background, behaviour.regions)  # the drawn ones; objects are drawn by the watcher
+    if objects is not None:
+        objects.draw(background)
     annotated = draw_detections(background, detections)  # labels stay on top
     new_events = engine.update(detections, timestamp_s, annotated)
     if monitor is not None:

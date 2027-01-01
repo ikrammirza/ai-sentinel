@@ -1,0 +1,63 @@
+# Objects the system looks for, one per line (YOLO-World open vocabulary). Lines starting with # are ignored.
+# Keep this list SHORT (about 30-50 names) and limited to what is really on the floor: every extra name
+# lowers the model's confidence in the right one. Plain everyday names work best. After editing, run
+# python -m sentinel.objects.prepare (about a minute) and restart monitoring.
+# More names to pick from: objects_full.txt.
+
+# CNC milling
+machine
+CNC milling machine
+machine control panel
+machine vice
+tool holder
+tool trolley
+metal part
+
+# Injection moulding
+injection moulding machine
+hopper
+injection mould
+plastic part
+material bag
+
+# Tool room
+workbench
+bench vice
+bench grinder
+drilling machine
+electric drill
+spanner
+screwdriver
+hammer
+pliers
+file
+vernier caliper
+micrometer
+dial indicator
+
+# Cutting
+cutting machine
+angle grinder
+saw
+metal sheet
+metal rod
+
+# Packing
+packing table
+cardboard box
+tape dispenser
+stretch film
+weighing scale
+label printer
+barcode scanner
+pallet
+plastic crate
+trolley
+
+# Design and programming (on the computer)
+computer monitor
+keyboard
+computer mouse
+laptop
+desk
+chair

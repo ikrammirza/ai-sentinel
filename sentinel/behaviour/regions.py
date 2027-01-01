@@ -26,6 +26,7 @@ class WorkRegion:
     polygon_norm: tuple[tuple[float, float], ...]
     color_hex: str = "#FFFFFF"  # drawn in its zone's colour
     work_profile: str | None = None  # its zone's work profile, if known
+    touch: bool = True  # False: only watched (a monitor found automatically), so a wrist in it is no contact
 
 
 @dataclass
@@ -37,21 +38,25 @@ class RegionGeometry:
     height: int = 0
     pixels: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
     centroids: dict[str, np.ndarray] = field(default_factory=dict)
+    watch_only: set[str] = field(default_factory=set)
 
     def ensure(self, width: int, height: int) -> None:
         if (width, height) == (self.width, self.height):
             return
         self.width, self.height = width, height
         self.pixels, self.centroids = {}, {}
+        self.watch_only = {region.region_id for region in self.regions if not region.touch}
         for region in self.regions:
             pts = polygon_to_pixels(list(region.polygon_norm), width, height).astype(float)
             self.pixels[region.region_id] = [tuple(p) for p in pts]
             self.centroids[region.region_id] = pts.mean(axis=0)
 
     def containing(self, point: np.ndarray) -> list[str]:
-        """Ids of the regions that contain this pixel point."""
+        """Ids of the regions that contain this pixel point (watch-only regions left out: a hand in front
+        of a monitor is not on it)."""
         x, y = float(point[0]), float(point[1])
-        return [rid for rid, poly in self.pixels.items() if point_in_polygon((x, y), poly)]
+        return [rid for rid, poly in self.pixels.items()
+                if rid not in self.watch_only and point_in_polygon((x, y), poly)]
 
 
 def draw_regions(frame_bgr: np.ndarray, regions: list[WorkRegion]) -> np.ndarray:

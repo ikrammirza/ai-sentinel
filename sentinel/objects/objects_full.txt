@@ -1,0 +1,254 @@
+# The full list of 248 names from 2026-12-31, kept for reference. NOT used: monitoring reads objects.txt.
+# A long list makes the small open-vocabulary model spread its confidence thin; copy names from here
+# into objects.txt only for objects that are really on the floor.
+CNC milling machine
+CNC lathe machine
+CNC drilling machine
+CNC grinding machine
+CNC machining centre
+Vertical machining centre
+Horizontal machining centre
+Turning machine
+Drilling machine
+Boring machine
+Surface grinding machine
+Injection moulding machine
+Injection mould
+Moulding die
+Machine
+Hopper
+Hopper dryer
+Plastic granules
+Plastic pellets
+Plastic component
+Plastic scrap
+Hydraulic press
+Mechanical press
+Laser cutting machine
+Plasma cutting machine
+Waterjet cutting machine
+CNC router
+Sheet metal cutting machine
+Bending machine
+Shearing machine
+Punching machine
+Welding machine
+Arc welding machine
+MIG welding machine
+TIG welding machine
+Welding torch
+Welding electrode
+Welding helmet
+Welding table
+Angle grinder
+Bench grinder
+Electric drill
+Hand drill
+Power saw
+Hacksaw
+Milling cutter
+Drill bit
+End mill
+Cutting tool
+Tool holder
+Machine chuck
+Machine vice
+Bench vice
+Clamping fixture
+Jig
+Clamp
+Spanner
+Adjustable wrench
+Ring spanner
+Socket wrench
+Torque wrench
+Screwdriver
+Electric screwdriver
+Pneumatic screwdriver
+Allen key
+Hex key
+Pliers
+Cutting pliers
+Long-nose pliers
+Hammer
+Rubber mallet
+Chisel
+Metal file
+Measuring tape
+Vernier caliper
+Digital caliper
+Micrometer
+Height gauge
+Depth gauge
+Dial indicator
+Bore gauge
+Feeler gauge
+Steel ruler
+Gauge block
+Go-No-Go gauge
+Workbench
+Assembly table
+Inspection table
+Packing table
+Tool cabinet
+Tool trolley
+Storage cabinet
+Conveyor belt
+Roller conveyor
+Assembly line
+Robotic arm
+Industrial robot
+Pick-and-place machine
+Assembly fixture
+Fastener
+Nut
+Bolt
+Screw
+Washer
+Rivet
+Spring
+Bearing
+Gear
+Shaft
+Metal component
+Metal plate
+Metal sheet
+Metal rod
+Metal pipe
+Metal bar
+Metal block
+Steel sheet
+Stainless steel sheet
+Aluminium sheet
+Copper sheet
+Rubber sheet
+Plastic sheet
+Plastic pipe
+Wooden board
+Glass sheet
+Fabric roll
+Raw material
+Finished product
+Semi-finished product
+Defective product
+Rejected product
+Scrap material
+Forklift
+Pallet truck
+Hand pallet jack
+Electric pallet jack
+Reach truck
+Overhead crane
+Industrial crane
+Hoist
+Lifting hook
+Trolley
+Hand truck
+Storage rack
+Pallet
+Wooden pallet
+Plastic pallet
+Metal pallet
+Storage bin
+Plastic container
+Storage box
+Cardboard box
+Shipping carton
+Material bag
+Drum
+Barrel
+Metal container
+Packaging machine
+Sealing machine
+Shrink wrapping machine
+Strapping machine
+Labelling machine
+Weighing machine
+Barcode scanner
+Label printer
+Tape dispenser
+Packing tape
+Bubble wrap
+Stretch film
+Plastic wrap
+Shipping label
+Barcode label
+Laser cutting equipment
+Cutting blade
+Grinding wheel
+Welding wire
+Welding rod
+Welding electrode
+CNC control panel
+Electrical control panel
+PLC panel
+Human-machine interface
+Industrial computer
+Desktop computer
+Laptop
+Computer monitor
+Keyboard
+Computer mouse
+Electrical cabinet
+Distribution board
+Circuit breaker
+Electric motor
+Servo motor
+Stepper motor
+Power supply
+Transformer
+Relay
+Battery
+Electrical cable
+Cable tray
+Push button
+Emergency stop button
+Indicator light
+Signal tower light
+Proximity sensor
+Temperature sensor
+Pressure sensor
+Limit switch
+Air compressor
+Air hose
+Pneumatic cylinder
+Hydraulic cylinder
+Hydraulic pump
+Water pump
+Cooling tower
+Industrial chiller
+Exhaust fan
+Industrial fan
+Ventilation duct
+Dust collector
+Fume extractor
+Water tank
+Oil tank
+Fuel tank
+Pipeline
+Gas cylinder
+Lubricant bottle
+Coolant container
+Chemical container
+Adhesive container
+Paint bucket
+Fire extinguisher
+Fire hose
+Fire alarm
+Smoke detector
+First aid box
+Safety barrier
+Safety railing
+Safety cone
+Safety barricade
+Warning sign
+Restricted-area sign
+Waste bin
+Scrap bin
+Spill kit
+Eye wash station
+Emergency shower
+Safety mirror
+chair
+computer
+injection moulding machine

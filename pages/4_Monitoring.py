@@ -7,7 +7,8 @@ version 5): for the whole track or from a moment on, or "not a worker". Correcti
 Identified workers' time in each zone (presence, not work) is worked out from these identities by
 sentinel/monitoring/attribution.py whenever the page refreshes. From database version 6 the runner also
 records behaviour cues (phone call, talking, hands at work area...; see sentinel/behaviour), shown with
-a reminder that the rules are not validated on manufacturing footage.
+a reminder that the rules are not validated on manufacturing footage. From version 7 it also finds
+objects by itself and records who interacted with which object and for how long (sentinel/objects).
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.behaviour import labels as behaviour_labels
 from sentinel.behaviour.summary import engagement_seconds
 from sentinel.monitoring import attribution
+from sentinel.objects.summary import interaction_totals, object_use
+from sentinel.objects.vocabulary import CATEGORIES, KIND_LABELS
 from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_activity, worker_zone_times
 from sentinel.monitoring.people import delete_people, find_continuations, load_tracks, person_picture
 from sentinel.storage.database import (
@@ -47,7 +50,7 @@ from sentinel.storage.database import (
     MonitoringSession,
     SessionError,
 )
-from sentinel.storage.migrate import V4, V5, V6
+from sentinel.storage.migrate import V4, V5, V6, V7
 from sentinel.ui.theme import CUSTOM_CSS
 from sentinel.vision.cameras import OFFLINE, ONLINE
 from sentinel.zones.presence import END_LEFT
@@ -96,6 +99,15 @@ BEHAVIOUR_NOTE = (
     "footage, can be wrong (a hand at the ear may be a scratch; two people at one bench may be working together), "
     "and show what the body looked like, not output or productivity. Work cues: hands at a work area, or facing it "
     "in a machine-tending or computer-work zone. Use them as pointers to check, not as verdicts."
+)
+
+INTERACTION_NOTE = (
+    "Objects are found automatically by an open-vocabulary detector from the list in sentinel/objects/objects.txt, "
+    "and an interaction is a wrist on an object (or the hips on a chair, a small object found in the hands, the face "
+    "turned to a machine or screen) for a few seconds. The words come from the kind of object and the kind of contact: "
+    "they describe what was seen, not the task that was done. The detector can mistake one object for a similar one, "
+    "and in the 2-D picture a hand in front of a machine looks like a hand on it. NOT validated on manufacturing-floor "
+    "footage; use these as pointers to check."
 )
 
 st.set_page_config(page_title="AI Sentinel: Monitoring", page_icon="🛡️", layout="wide")
@@ -534,6 +546,71 @@ def behaviour_periods_table(session: MonitoringSession, facts: dict, links: dict
     )
 
 
+def interaction_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    """One row per person and activity: what they did with objects, how often and for how long."""
+    table = []
+    for track_id, rows in sorted(interaction_totals(facts["interactions"]).items()):
+        for description, count, seconds in rows:
+            table.append({
+                "Person": f"Person {track_id}",
+                **({"Worker": identity_text(session, links.get(track_id, []))} if identity else {}),
+                "What they did": description,
+                "Times": count,
+                "Total time": duration(seconds),
+            })
+    return pd.DataFrame(table)
+
+
+def worker_interaction_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    """One row per identified worker and activity, over all their tracker numbers."""
+    rows = [{"track_id": i["track_id"], "posture": i["description"], "start_s": i["start_s"], "end_s": i["end_s"]}
+            for i in facts["interactions"]]
+    table = []
+    for row in worker_activity(facts["visible"], rows, [l for t in links.values() for l in t]):
+        for description, seconds in sorted(row.posture_s.items(), key=lambda item: -item[1]):
+            if seconds > 0:
+                table.append({"Worker": row.worker_name, "Worker ID": row.worker_code,
+                              "What they did": description, "Total time": duration(seconds)})
+    return pd.DataFrame(table)
+
+
+def interaction_periods_table(session: MonitoringSession, facts: dict, links: dict[int, list[IdentityLink]]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "Person": f"Person {i['track_id']}",
+                **({"Worker": identity_text(session, links.get(i["track_id"], []))} if identity else {}),
+                "What they did": i["description"],
+                "Object": f"{i['label']} #{i['object_no']}" if i["object_no"] is not None else f"{i['label']} (in hand)",
+                "Contact": KIND_LABELS.get(i["kind"], i["kind"]),
+                "From": moment(session, i["start_s"]),
+                "To": moment(session, i["end_s"]),
+                "Duration": duration(i["end_s"] - i["start_s"]),
+                "Evidence": f"{i['evidence']:.0%}",
+            }
+            for i in facts["interactions"]
+        ]
+    )
+
+
+def objects_table(session: MonitoringSession, facts: dict) -> pd.DataFrame:
+    use = object_use(facts["interactions"])
+    table = []
+    for o in facts["objects"]:
+        seconds, people = use.get(o["object_no"], (0.0, set()))
+        table.append({
+            "Object": f"{o['label']} #{o['object_no']}",
+            "Kind": CATEGORIES[o["category"]].name if o["category"] in CATEGORIES else o["category"],
+            "First seen": moment(session, o["first_s"]),
+            "Last seen": moment(session, o["last_s"]),
+            "Found in searches": o["sightings"],
+            "Best score": f"{o['confidence']:.2f}",
+            "In use": duration(seconds),
+            "Used by": ", ".join(f"Person {t}" for t in sorted(people)),
+        })
+    return pd.DataFrame(table)
+
+
 def piece_worker(piece: VisitPiece) -> str:
     if piece.identity == attribution.IDENTIFIED:
         return f"{piece.worker_name} ({piece.worker_code})"
@@ -702,9 +779,34 @@ def session_view(session_id: int) -> None:
                                "probability.")
             elif db.schema_version() < V6:
                 st.caption("Behaviour cues (phone, talking, hands at work) need the database update to version 6.")
-            elif not db.session_work_regions(session.id):
-                st.caption("No behaviour periods yet. Tip: draw work regions on the Zones page; without them only "
-                           "phone, talking and moving can be judged.")
+            elif db.schema_version() < V7 and not db.session_work_regions(session.id):
+                st.caption("No behaviour periods yet. Tip: draw work regions on the Zones page, or update the "
+                           "database to version 7 so objects are found automatically.")
+            if db.schema_version() < V7:
+                st.caption("Automatic objects and interactions need the database update to version 7. Stop the app "
+                           "and monitoring, then run: python -m sentinel.storage.migrate "
+                           f'"{config.DB_PATH}" --confirm-real')
+            elif facts["interactions"]:
+                st.markdown("**What people did with objects**")
+                st.dataframe(interaction_table(session, facts, links), hide_index=True, width="stretch")
+                if identity:
+                    by_worker = worker_interaction_table(session, facts, links)
+                    if not by_worker.empty:
+                        st.markdown("**What workers did with objects**")
+                        st.dataframe(by_worker, hide_index=True, width="stretch")
+                st.caption(INTERACTION_NOTE)
+                with st.expander(f"Interaction periods ({len(facts['interactions'])})"):
+                    st.dataframe(interaction_periods_table(session, facts, links), hide_index=True, width="stretch")
+                    st.caption("Evidence: the share of the few-second window that showed the contact (for objects in "
+                               "the hands, the detector's best score). It is not a probability.")
+            elif facts["objects"]:
+                st.caption(f"{len(facts['objects'])} object(s) found, no interactions with them yet.")
+            elif session.status != SESSION_QUEUED:
+                st.caption("No objects found yet. The whole picture is searched every few seconds; the first search "
+                           "loads the object model, which can take a while.")
+            if facts["objects"]:
+                with st.expander(f"Objects found ({len(facts['objects'])})"):
+                    st.dataframe(objects_table(session, facts), hide_index=True, width="stretch")
             if facts["visits"]:
                 pieces = attribute_visits(
                     facts["visits"], [link for track in links.values() for link in track], zones,

@@ -154,6 +154,43 @@ PHONE_CHECK_INTERVAL_S = 1.0  # at most one check per person per this many video
 PHONE_MAX_CHECKS_PER_FRAME = 2
 PHONE_HAND_DISTANCE = 0.6  # torso lengths between a phone and a wrist (or the head)
 
+# ---------- Automatic objects and interactions (sentinel/objects) ----------
+# The objects listed in OBJECT_LIST_PATH are found by an open-vocabulary detector (YOLO-World), merged
+# over time into numbered objects, and every person's contact with them is recorded as interaction
+# periods ("operating the CNC lathe machine 4 min"). NOT validated on manufacturing footage.
+OBJECT_DETECTION = True
+OBJECT_LIST_PATH = BASE_DIR / "sentinel" / "objects" / "objects.txt"
+OBJECT_OPEN_VOCABULARY = True  # False: use only the few COCO objects of yolov8n.pt (no CLIP needed)
+OBJECT_MODEL_NAME = "yolov8s-worldv2.pt"  # downloaded on first use; -m- and -l- see more but are slower
+OBJECT_MODEL_DIR = BASE_DIR / "outputs" / "models"  # the model built for objects.txt is saved here
+OBJECT_MIN_CONFIDENCE = 0.15  # open-vocabulary scores are lower than closed-set ones
+OBJECT_SURE_CONFIDENCE = 0.45  # one sighting this confident is enough to count an object
+OBJECT_IMGSZ = 640  # whole-picture search
+OBJECT_HAND_IMGSZ = 320  # search around one person (small crops are enlarged to this size)
+OBJECT_MAX_PER_PICTURE = 60
+OBJECT_SCAN_INTERVAL_VIDEO_S = 3.0  # video seconds between whole-picture searches in uploaded videos
+OBJECT_SCAN_INTERVAL_LIVE_S = 10.0  # the same for live cameras, where computing time is shared
+OBJECT_HAND_CHECK_INTERVAL_S = 1.5  # per person, video seconds between searches of their hands
+OBJECT_HAND_CHECKS_PER_FRAME = 1
+OBJECT_CONFIRM_SIGHTINGS = 2  # searches an object must be seen in before it counts
+OBJECT_FORGET_SCANS = 3  # searches without it (and nobody in front of it) before it is forgotten
+OBJECT_MATCH_IOU = 0.35  # overlap at which a sighting is the same object as before
+OBJECT_BOX_SMOOTHING = 0.3  # weight of a new sighting in the object's box
+OBJECT_PERSON_IOU = 0.7  # a "sighting" overlapping a person this much is the person
+OBJECT_HIDDEN_SHARE = 0.3  # part of an object behind a person at which not seeing it is no miss
+OBJECT_MAX_REGION_SHARE = 0.35  # bigger objects are not used as work regions for the behaviour cues
+OBJECT_WINDOW_S = 3.0  # seconds of cues looked at to start an interaction
+OBJECT_START_SHARE = 0.5  # part of the window with the cue for an interaction to start
+OBJECT_MIN_S = 1.0  # the cue must have lasted this long
+OBJECT_START_GAP_S = 1.0  # a longer break before that splits off an earlier brush past the object
+OBJECT_END_GAP_S = 2.0  # an interaction ends after its cue has been missing this long
+OBJECT_TOUCH_MARGIN = 0.25  # torso lengths around an object's box that still count as touching it
+OBJECT_BEHIND_MARGIN = 0.5  # torso lengths: a person whose box ends this far above an object's bottom is behind it
+OBJECT_LOOK_ANGLE = 30.0  # degrees between where the face points and the object for "looking at"
+OBJECT_LOOK_DISTANCE = 8.0  # torso lengths: further objects are not "looked at"
+OBJECT_HAND_DISTANCE = 0.6  # torso lengths between a wrist and the centre of an object held in it
+OBJECT_HOLD_CONFIRM = 2  # hand searches in a row with (or without) the object to start (or end) holding
+
 # ---------- Ground truth (Phase A) ----------
 DATASET_DIR = BASE_DIR / "datasets"  # one folder per labelled dataset; the videos stay outside git
 EVAL_STEP_S = 0.5  # labelled periods are scored every this many seconds

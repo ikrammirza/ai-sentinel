@@ -115,7 +115,7 @@ def decide(samples: list[Sample], has_regions: bool, region_names: dict[str, str
         return Decision(ATTENDING, looking, {"region": names.get(region, region)})
 
     if not has_regions:
-        return Decision(UNCLEAR, 0.0, {"reason": "no work regions drawn"})
+        return Decision(UNCLEAR, 0.0, {"reason": "no work regions or objects"})
     if share(lambda s: s.cues.wrists_visible) < 0.5:
         return Decision(UNCLEAR, 0.0, {"reason": "hands not visible"})
     return Decision(IDLE, 1.0 - max(hands, looking), {})
@@ -142,15 +142,30 @@ class BehaviourMonitor:
         lost_timeout_s: float = config.LOST_TRACK_TIMEOUT_S,
         phone: PhoneFinder | None = None,
     ) -> None:
-        self.regions = list(regions)
+        self.regions = list(regions)  # drawn on the Zones page
+        self.object_regions: list[WorkRegion] = []  # objects found automatically (see set_object_regions)
         self.window_s = window_s
         self.lost_timeout_s = lost_timeout_s
         self.phone = phone
-        self.geometry = RegionGeometry(self.regions)
-        self.region_names = {r.region_id: r.name for r in self.regions}
+        self._rebuild()
         self.segments: list[BehaviourSegment] = []
         self.phone_sightings: list[tuple[float, int]] = []  # (time, track_id)
         self._tracks: dict[int, _Track] = {}
+
+    def _rebuild(self) -> None:
+        everything = self.regions + self.object_regions
+        self.geometry = RegionGeometry(everything)
+        self.region_names = {r.region_id: r.name for r in everything}
+
+    def set_object_regions(self, regions: list[WorkRegion]) -> None:
+        """The work objects found automatically (objects/watcher.py), used like drawn work regions."""
+        if regions != self.object_regions:
+            self.object_regions = list(regions)
+            self._rebuild()
+
+    @property
+    def has_regions(self) -> bool:
+        return bool(self.regions or self.object_regions)
 
     # ---------- queries ----------
     def current(self) -> dict[int, str]:
@@ -174,7 +189,7 @@ class BehaviourMonitor:
         t = float(timestamp_s)
         for track_id in [tid for tid, tr in self._tracks.items() if t - tr.last_seen >= self.lost_timeout_s]:
             del self._tracks[track_id]
-        if frame is not None and self.regions:
+        if frame is not None and self.has_regions:
             height, width = frame.shape[:2]
             self.geometry.ensure(width, height)
 
@@ -184,7 +199,7 @@ class BehaviourMonitor:
             keypoints, track_id = det.get("keypoints"), det.get("track_id")
             if keypoints is None or track_id is None:
                 continue
-            people[track_id] = person_cues(keypoints, self.geometry if self.regions and frame is not None else None)
+            people[track_id] = person_cues(keypoints, self.geometry if self.has_regions and frame is not None else None)
             boxes[track_id] = det
         if not people:
             return
@@ -207,7 +222,7 @@ class BehaviourMonitor:
             track.samples.append(Sample(t, cues, walking[track_id], partners.get(track_id), phone_seen.get(track_id)))
             while track.samples and t - track.samples[0].t > self.window_s:
                 track.samples.popleft()
-            self._set(track, decide(list(track.samples), bool(self.regions), self.region_names), t)
+            self._set(track, decide(list(track.samples), self.has_regions, self.region_names), t)
 
     # ---------- internals ----------
     def _phone_checks(self, frame, people: dict[int, PersonCues], boxes: dict[int, dict], t: float) -> dict[int, bool]:

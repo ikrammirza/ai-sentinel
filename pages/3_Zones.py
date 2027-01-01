@@ -334,6 +334,11 @@ with right:
     # ---------- work regions of this zone ----------
     st.divider()
     st.subheader("Work regions")
+    st.caption(
+        "Optional. From database version 7 the system finds machines, tools, benches, computers and other objects "
+        "by itself (list: sentinel/objects/objects.txt) and records who interacts with them. Draw a work region "
+        "only for something the detector does not find, such as a flat machine panel."
+    )
     drawing_region = False
     region_points: list = []
     region_name = ""

@@ -55,6 +55,12 @@ Version 6 (Phase B) adds work regions and behaviour cues:
 - behaviour_segments: the behaviour periods the runner records (phone call, talking, hands at work...),
   with the share of the window that showed the cue and a small JSON detail.
 Rollback refuses once any work region or behaviour period exists; restore the backup instead.
+
+Version 7 adds automatic objects and person-object interactions (sentinel/objects):
+- session_objects: the objects found in a session's pictures (name, category, box, when seen).
+- object_interactions: who had their hands on, held, sat on or looked at which object, from when to
+  when, with the words for it ("operating the CNC lathe machine").
+Rollback refuses once any object or interaction is recorded; restore the backup instead.
 """
 
 from __future__ import annotations
@@ -65,8 +71,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-V1, V2, V3, V4, V5, V6 = 0, 2, 3, 4, 5, 6  # the original database has no version number (user_version 0)
-LATEST = V6
+V1, V2, V3, V4, V5, V6, V7 = 0, 2, 3, 4, 5, 6, 7  # the original database has no version number (user_version 0)
+LATEST = V7
 
 LEGACY_TABLES = ("assignments", "shifts", "station_hours", "station_totals")  # children first
 WORK_PROFILES = {"machine": "machine_tending", "tools": "hands_on", "computer": "hands_on"}
@@ -736,6 +742,82 @@ def rollback_v6(conn: sqlite3.Connection) -> list[str]:
     return ["Removed the work region and behaviour tables."]
 
 
+_V7_TABLES = ("object_interactions", "session_objects")
+_V7_OBJECTS = """
+CREATE TABLE session_objects (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    object_no INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    category TEXT NOT NULL,
+    box TEXT NOT NULL,
+    first_s REAL NOT NULL,
+    last_s REAL NOT NULL,
+    sightings INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, object_no)
+);
+CREATE TABLE object_interactions (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seg_no INTEGER NOT NULL,
+    track_id INTEGER NOT NULL,
+    object_no INTEGER,
+    label TEXT NOT NULL,
+    category TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL,
+    start_s REAL NOT NULL,
+    end_s REAL NOT NULL,
+    evidence REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, seg_no)
+);
+CREATE INDEX object_interactions_by_track ON object_interactions (session_id, track_id);
+"""
+
+
+def migrate_to_v7(conn: sqlite3.Connection) -> list[str]:
+    """Run inside one transaction. Returns notes for the operator."""
+    if version(conn) != V6:
+        raise MigrationError(f"Expected a v6 database (user_version {V6}), found user_version {version(conn)}")
+    clashes = [t for t in _V7_TABLES if t in _tables(conn)]
+    if clashes:
+        raise MigrationError(f"Tables already exist: {', '.join(clashes)}")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for statement in _split(_V7_OBJECTS):
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {V7}")
+        _check_integrity(conn, "the migrated database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Added automatic objects and person-object interactions."]
+
+
+def rollback_v7(conn: sqlite3.Connection) -> list[str]:
+    """Undo migrate_to_v7 inside one transaction. Refuses once any object or interaction is recorded."""
+    if version(conn) != V7:
+        raise MigrationError(f"Expected a v7 database (user_version {V7}), found user_version {version(conn)}")
+    objects = conn.execute("SELECT COUNT(*) FROM session_objects").fetchone()[0]
+    interactions = conn.execute("SELECT COUNT(*) FROM object_interactions").fetchone()[0]
+    if objects or interactions:
+        raise MigrationError(
+            f"{objects} object(s) and {interactions} interaction(s) are recorded and cannot be kept in v6. "
+            "Restore the backup made before the v7 migration instead."
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in _V7_TABLES:
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"PRAGMA user_version = {V6}")
+        _check_integrity(conn, "the rolled-back database")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return ["Removed the object and interaction tables."]
+
+
 def _move_to_legacy(conn: sqlite3.Connection, table: str) -> str:
     """Copy a table to legacy_<table> (no foreign keys), record its definition, drop it."""
     original = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
@@ -782,6 +864,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
         notes += migrate_to_v5(conn)
     if version(conn) == V5 and target >= V6:
         notes += migrate_to_v6(conn)
+    if version(conn) == V6 and target >= V7:
+        notes += migrate_to_v7(conn)
     if version(conn) != target:
         raise MigrationError(f"Database is at version {version(conn)}; this program migrates up to {target}")
     return notes
@@ -790,6 +874,8 @@ def upgrade(conn: sqlite3.Connection, target: int = LATEST) -> list[str]:
 def rollback_latest(conn: sqlite3.Connection) -> list[str]:
     """Undo the newest migration only."""
     current = version(conn)
+    if current == V7:
+        return rollback_v7(conn)
     if current == V6:
         return rollback_v6(conn)
     if current == V5:
