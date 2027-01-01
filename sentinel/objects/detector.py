@@ -10,8 +10,9 @@ ahead of time (for example before copying the project to another PC) with:
 
 If the open-vocabulary model cannot be built or loaded, the detector falls back to the pretrained COCO
 model (yolov8n.pt), which knows only a few of the objects (keyboard, laptop, mouse, monitor, chair,
-scissors, knife, bottle, cup, book) and says so in disabled_reason / mode. If that fails too, object
-detection turns itself off and the rest of monitoring carries on.
+scissors, knife, bottle, cup, book) and says so in mode / fallback_reason, with a warning in the log and
+on the Monitoring page (through write_status). If that fails too, object detection turns itself off and
+the rest of monitoring carries on.
 
 Neither model has been validated on manufacturing-floor footage. Open-vocabulary detectors are weaker
 on rare industrial names than on everyday ones, and similar names (MIG vs TIG welding machine) are
@@ -20,9 +21,11 @@ often confused; the label is the model's best guess, not a verified identificati
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
@@ -35,6 +38,13 @@ log = logging.getLogger("ai_sentinel")
 
 MODE_OPEN = "open vocabulary"
 MODE_COCO = "COCO fallback"
+MODE_OFF = "off"
+
+FALLBACK_WARNING = (
+    "Specialised manufacturing object detection is NOT active: the YOLO-World model could not be used, so only "
+    "the few everyday COCO objects are found (" + ", ".join(sorted(set(COCO_FALLBACK.values()), key=str.lower)) + "). "
+    "Machines, tools, trolleys, parts and the rest of objects.txt will not be detected."
+)
 
 
 @dataclass(frozen=True)
@@ -97,12 +107,44 @@ def build_open_model(vocabulary: Vocabulary, force: bool = False):
     return model
 
 
-def _load(vocabulary: Vocabulary) -> tuple[object, str, dict[int, str]]:
+def write_status(mode: str, reason: str, vocabulary: Vocabulary, object_names: int = 0) -> None:
+    """Record which object model monitoring is using, for the Monitoring page (which runs in another
+    process). Never raises: a status file that cannot be written must not stop monitoring."""
+    record = {
+        "mode": mode,
+        "reason": reason[:600],
+        "model": config.OBJECT_MODEL_NAME if mode == MODE_OPEN else config.PHONE_MODEL_NAME if mode == MODE_COCO else "",
+        "object_names": object_names,
+        "list_names": len(vocabulary.labels),
+        "fingerprint": vocabulary.fingerprint,
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    path = Path(config.OBJECT_STATUS_PATH)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        temporary.replace(path)
+    except OSError as exc:
+        log.debug("Could not write %s: %s", path, exc)
+
+
+def read_status() -> dict | None:
+    """The record write_status left, or None when monitoring has not loaded an object model yet."""
+    try:
+        record = json.loads(Path(config.OBJECT_STATUS_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _load(vocabulary: Vocabulary) -> tuple[object, str, dict[int, str], str]:
     with _load_lock:
         return _load_unlocked(vocabulary)
 
 
-def _load_unlocked(vocabulary: Vocabulary) -> tuple[object, str, dict[int, str]]:
+def _load_unlocked(vocabulary: Vocabulary) -> tuple[object, str, dict[int, str], str]:
+    """(model, mode, class id -> our name, why the open-vocabulary model is not used ("" when it is))."""
     key = vocabulary.fingerprint
     if key in _loaded:
         return _loaded[key]
@@ -110,19 +152,27 @@ def _load_unlocked(vocabulary: Vocabulary) -> tuple[object, str, dict[int, str]]
     if config.OBJECT_OPEN_VOCABULARY:
         try:
             model = build_open_model(vocabulary)
-            entry = (model, MODE_OPEN, dict(enumerate(vocabulary.labels)))
+            entry = (model, MODE_OPEN, dict(enumerate(vocabulary.labels)), "")
             _loaded[key] = entry
+            log.info("Object detection: YOLO-World open-vocabulary model active (%s, %d names from objects.txt)",
+                     model_path(vocabulary).name, len(vocabulary.labels))
+            write_status(MODE_OPEN, "", vocabulary, len(vocabulary.labels))
             return entry
         except Exception as exc:  # no internet, no git for the CLIP install, old ultralytics...
             errors.append(f"open-vocabulary model: {exc}")
-            log.warning("Object detection: open-vocabulary model not available (%s); using COCO objects", exc)
+            fallback_reason = f"YOLO-World model not available: {exc}"
+    else:
+        fallback_reason = "turned off in config.OBJECT_OPEN_VOCABULARY"
     try:
         from sentinel.vision.detector import load_model
 
         model = load_model(_weights(config.PHONE_MODEL_NAME))  # yolov8n.pt, COCO
         classes = {cid: COCO_FALLBACK[name] for cid, name in model.names.items() if name in COCO_FALLBACK}
-        entry = (model, MODE_COCO, classes)
+        entry = (model, MODE_COCO, classes, fallback_reason)
         _loaded[key] = entry
+        log.warning("Object detection: USING COCO FALLBACK. %s Reason: %s. Fix: python -m sentinel.objects.prepare "
+                    "(needs internet and git), then restart monitoring.", FALLBACK_WARNING, fallback_reason)
+        write_status(MODE_COCO, fallback_reason, vocabulary, len(classes))
         return entry
     except Exception as exc:
         errors.append(f"COCO model: {exc}")
@@ -138,6 +188,7 @@ class ObjectDetector:
         self._model = model
         self._classes: dict[int, str] = dict(enumerate(self.vocabulary.labels))
         self.mode = mode if model is not None else ""
+        self.fallback_reason = ""  # why the COCO fallback is used instead of YOLO-World
         self.disabled_reason = "" if config.OBJECT_DETECTION else "turned off in config.OBJECT_DETECTION"
         self.runs = 0
 
@@ -148,10 +199,12 @@ class ObjectDetector:
     def _get_model(self):
         if self._model is None and not self.disabled_reason:
             try:
-                self._model, self.mode, self._classes = _load(self.vocabulary)
+                self._model, self.mode, self._classes, self.fallback_reason = _load(self.vocabulary)
             except Exception as exc:
                 self.disabled_reason = f"object model not available: {exc}"
+                self.mode = MODE_OFF
                 log.warning("Object detection off: %s", exc)
+                write_status(MODE_OFF, self.disabled_reason, self.vocabulary)
         return self._model
 
     def detect(
@@ -179,7 +232,9 @@ class ObjectDetector:
                 )
         except Exception as exc:
             self.disabled_reason = f"object detection failed: {exc}"
+            self.mode = MODE_OFF
             log.warning("Object detection off: %s", exc)
+            write_status(MODE_OFF, self.disabled_reason, self.vocabulary)
             return []
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
             return []

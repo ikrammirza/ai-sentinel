@@ -344,6 +344,10 @@ An interaction ends 2 s after its cue was last seen. Thresholds are in `config.p
    ```
    The model is saved under `outputs/models/` and rebuilt when `objects.txt` changes. Copy that folder with the project to run on a PC without internet. Without this step, monitoring builds the model on its first search; if that fails, it falls back to the few objects the COCO model knows (keyboard, laptop, mouse, monitor, chair, scissors, knife, bottle, cup, book) and logs why.
 
+   CLIP is listed in `requirements.txt` (installed from GitHub, so `git` must be installed before `pip install -r requirements.txt`). Model weights (`*.pt`) and `outputs/` are not in git: a fresh clone downloads the weights and builds the object model on the first run.
+
+**Which detection is active:** the Monitoring page shows it under *Monitoring service*: green when YOLO-World is active, and a **warning that specialised manufacturing object detection is NOT active** when monitoring fell back to the COCO objects, with the reason and the command to fix it. The same warning is in `outputs/service.log`; the page reads `outputs/object_detector_status.json`, which monitoring writes when it loads the object model.
+
 **Computing time:** a whole-picture search with YOLO-World takes much longer than the pose model on a CPU, which is why it runs only every few seconds; expect a short stall in the picture rate at each search on slow PCs. `yolov8s-worldv2.pt` is the smallest model; `-m-` or `-l-` find more but are slower. Lower `OBJECT_IMGSZ` or raise the search intervals in `config.py` if a live camera falls behind.
 
 **Limits (read before relying on it):**

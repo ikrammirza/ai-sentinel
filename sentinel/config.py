@@ -163,6 +163,7 @@ OBJECT_LIST_PATH = BASE_DIR / "sentinel" / "objects" / "objects.txt"
 OBJECT_OPEN_VOCABULARY = True  # False: use only the few COCO objects of yolov8n.pt (no CLIP needed)
 OBJECT_MODEL_NAME = "yolov8s-worldv2.pt"  # downloaded on first use; -m- and -l- see more but are slower
 OBJECT_MODEL_DIR = BASE_DIR / "outputs" / "models"  # the model built for objects.txt is saved here
+OBJECT_STATUS_PATH = BASE_DIR / "outputs" / "object_detector_status.json"  # which model monitoring loaded, for the Monitoring page
 OBJECT_MIN_CONFIDENCE = 0.15  # open-vocabulary scores are lower than closed-set ones
 OBJECT_SURE_CONFIDENCE = 0.45  # one sighting this confident is enough to count an object
 OBJECT_IMGSZ = 640  # whole-picture search

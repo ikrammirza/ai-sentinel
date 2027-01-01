@@ -16,7 +16,7 @@ import sys
 import time
 
 from sentinel import config
-from sentinel.objects.detector import ObjectDetector, build_open_model, model_path
+from sentinel.objects.detector import FALLBACK_WARNING, ObjectDetector, build_open_model, model_path
 from sentinel.objects.vocabulary import load_vocabulary
 
 
@@ -33,7 +33,8 @@ def main(argv: list[str] | None = None) -> int:
         model = build_open_model(vocabulary, force=args.force)
     except Exception as exc:
         print(f"Could not build the open-vocabulary model: {exc}")
-        print("Monitoring will use the few COCO objects of yolov8n.pt instead.")
+        print(f"WARNING: {FALLBACK_WARNING}")
+        print("Check the internet connection and that git is installed (git --version), then run this again.")
         return 1
     print(f"Model ready: {model_path(vocabulary)} ({time.perf_counter() - started:.0f} s)")
 

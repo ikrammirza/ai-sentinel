@@ -4,3 +4,6 @@ numpy>=1.26
 pandas>=2.1
 ultralytics>=8.3
 streamlit-image-coordinates>=0.1.6
+# Text encoder YOLO-World needs to build the object model for objects.txt (python -m sentinel.objects.prepare).
+# Installed from GitHub, so git must be installed. Without it, object detection falls back to the COCO objects.
+clip @ git+https://github.com/ultralytics/CLIP.git

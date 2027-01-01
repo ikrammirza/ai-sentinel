@@ -32,8 +32,9 @@ from sentinel.activity.posture import SITTING, STANDING, UNKNOWN, WALKING
 from sentinel.behaviour import labels as behaviour_labels
 from sentinel.behaviour.summary import engagement_seconds
 from sentinel.monitoring import attribution
+from sentinel.objects.detector import FALLBACK_WARNING, MODE_COCO, MODE_OPEN, model_path, read_status
 from sentinel.objects.summary import interaction_totals, object_use
-from sentinel.objects.vocabulary import CATEGORIES, KIND_LABELS
+from sentinel.objects.vocabulary import CATEGORIES, KIND_LABELS, load_vocabulary
 from sentinel.monitoring.attribution import VisitPiece, attribute_visits, worker_activity, worker_zone_times
 from sentinel.monitoring.people import delete_people, find_continuations, load_tracks, person_picture
 from sentinel.storage.database import (
@@ -296,6 +297,70 @@ else:
         with st.spinner("Starting..."):
             start_runner()
         st.rerun()
+
+
+# ---------- object detection mode ----------
+PREPARE_COMMAND = "python -m sentinel.objects.prepare"
+
+
+def status_time(utc_text: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat((utc_text or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+@st.fragment(run_every=10)
+def object_detection_status() -> None:
+    """Which object model monitoring uses (written by sentinel/objects/detector.py in the monitoring
+    process), with a clear warning when it fell back to the COCO objects."""
+    if not config.OBJECT_DETECTION:
+        st.caption("Object detection is turned off in config.OBJECT_DETECTION.")
+        return
+    try:
+        vocabulary = load_vocabulary(config.OBJECT_LIST_PATH)
+    except OSError as exc:
+        st.warning(f"Cannot read the object list {config.OBJECT_LIST_PATH}: {exc}")
+        return
+    prepared = model_path(vocabulary)
+    status = read_status()
+    if status is None:  # monitoring has not searched for objects yet
+        if not config.OBJECT_OPEN_VOCABULARY:
+            st.warning(f"⚠️ {FALLBACK_WARNING} Reason: turned off in config.OBJECT_OPEN_VOCABULARY.")
+        elif prepared.is_file():
+            st.info("Object detection: the YOLO-World model for objects.txt is built and is loaded at the first search.")
+        else:
+            st.warning(
+                "The YOLO-World model for objects.txt has not been built yet. Monitoring tries to build it at its first "
+                "search (needs internet and git); if that fails, it falls back to the few everyday COCO objects and "
+                "specialised manufacturing object detection is NOT active. Build it now in the project folder:"
+            )
+            st.code(PREPARE_COMMAND, language="bash")
+        return
+    when = local_time(status.get("updated_utc"))
+    source = "" if runner_running() else " (last monitoring run)"
+    mode = status.get("mode")
+    if mode == MODE_OPEN:
+        text = (f"Object detection: YOLO-World specialised detection active, {status.get('object_names', 0)} names "
+                f"from objects.txt (loaded {when}{source}).")
+        if status.get("fingerprint") != vocabulary.fingerprint:
+            text += " objects.txt has changed since: restart monitoring to use the new list."
+        st.success(text)
+    elif mode == MODE_COCO:
+        st.warning(f"⚠️ {FALLBACK_WARNING}")
+        st.caption(f"Reason ({when}{source}): {status.get('reason') or 'unknown'}")
+        loaded_at = status_time(status.get("updated_utc"))
+        if prepared.is_file() and loaded_at is not None and prepared.stat().st_mtime > loaded_at:
+            st.info("The YOLO-World model has been built since. Stop and start monitoring to use it.")
+        else:
+            st.caption("Fix: run this in the project folder (needs internet and git), then stop and start monitoring.")
+            st.code(PREPARE_COMMAND, language="bash")
+    else:
+        st.error(f"Object detection is off ({when}{source}): {status.get('reason') or 'unknown'}. "
+                 "People tracking and the rest of monitoring carry on without objects.")
+
+
+object_detection_status()
 
 
 # ---------- live cameras ----------
